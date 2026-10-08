@@ -18,11 +18,11 @@ package com.bloomberg.selekt.jdbc.statement
 
 import com.bloomberg.selekt.CancellationSignal
 import com.bloomberg.selekt.ICursor
-import com.bloomberg.selekt.ISQLRawStatement
 import com.bloomberg.selekt.ISQLStatement
 import com.bloomberg.selekt.OperationCancelledException
 import com.bloomberg.selekt.ParameterRow
 import com.bloomberg.selekt.SQLDatabase
+import com.bloomberg.selekt.SQLStatementInformation
 import com.bloomberg.selekt.jdbc.SelektPreparedStatement
 import com.bloomberg.selekt.jdbc.isWrapperFor
 import com.bloomberg.selekt.jdbc.unwrap
@@ -85,13 +85,15 @@ internal class JdbcPreparedStatementTest {
     @Suppress("Detekt.LongMethod")
     fun setUp() {
         database = mock<SQLDatabase> {
-            whenever(it.prepare(any())) doAnswer { invocation ->
+            whenever(it.inspectStatement(any())) doAnswer { invocation ->
                 val statementSql = invocation.getArgument<String>(0)
                 val parameterCount = statementSql.count { character -> character == '?' }
-                mock<ISQLRawStatement> {
-                    whenever(it.parameterCount) doReturn parameterCount
-                    whenever(it.isReadOnly) doReturn statementSql.trimStart().startsWith("SELECT", ignoreCase = true)
-                }
+                SQLStatementInformation(
+                    statementSql.trimStart().startsWith("SELECT", ignoreCase = true),
+                    parameterCount,
+                    emptyArray(),
+                    emptyArray()
+                )
             }
             whenever(it.queryForwardOnly(any<String>(), any<Array<Any?>>())) doAnswer { invocation ->
                 it.query(

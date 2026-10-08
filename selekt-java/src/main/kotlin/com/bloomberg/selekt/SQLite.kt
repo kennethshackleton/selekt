@@ -381,6 +381,25 @@ open class SQLite(
         listener: SQLCommitListener?
     ) = checkConnectionSQLCode(db, sqlite.commitHook(db, enabled, listener))
 
+    fun createSession(db: DatabaseHandle, databaseName: String = "main"): SessionHandle {
+        val holder = LongArray(1)
+        checkConnectionSQLCode(db, sqlite.sessionCreate(db, databaseName, holder))
+        return SessionHandle(holder[0])
+    }
+
+    fun enableSessionRowId(session: SessionHandle) = checkSQLCode(sqlite.sessionEnableRowId(session))
+
+    fun attachSession(session: SessionHandle, table: String? = null) =
+        checkSQLCode(sqlite.sessionAttach(session, table))
+
+    fun sessionChangeset(session: SessionHandle): ByteArray {
+        val holder = arrayOfNulls<ByteArray>(1)
+        checkSQLCode(sqlite.sessionChangeset(session, holder))
+        return checkNotNull(holder[0]) { "SQLite Session returned no changeset." }
+    }
+
+    fun deleteSession(session: SessionHandle) = sqlite.sessionDelete(session)
+
     fun databaseHandle(statement: Long) = sqlite.databaseHandle(statement)
 
     fun databaseHandle(statement: StatementHandle) = sqlite.databaseHandle(statement)
@@ -429,6 +448,18 @@ open class SQLite(
         op: Int,
         value: Int
     ) = checkConnectionSQLCode(db, sqlite.databaseConfig(db, op, value))
+
+    fun clusterStatementAuthorizer(db: DatabaseHandle, enabled: Boolean) =
+        checkConnectionSQLCode(db, sqlite.clusterStatementAuthorizer(db, enabled))
+
+    fun clusterStatementClassificationAuthorizer(db: DatabaseHandle, enabled: Boolean) =
+        checkConnectionSQLCode(db, sqlite.clusterStatementClassificationAuthorizer(db, enabled))
+
+    fun forceClusterTransactionRollback(db: DatabaseHandle) =
+        checkConnectionSQLCode(db, sqlite.forceClusterTransactionRollback(db))
+
+    fun validateClusterReplicationSchema(db: DatabaseHandle): SQLCode =
+        sqlite.validateClusterReplicationSchema(db)
 
     fun extendedResultCodes(db: Long, onOff: Int) = sqlite.extendedResultCodes(db, onOff)
 

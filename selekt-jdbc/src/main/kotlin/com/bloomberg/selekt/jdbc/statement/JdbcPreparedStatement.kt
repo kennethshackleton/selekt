@@ -153,6 +153,7 @@ private fun prepareCacheEntry(
     resultSetConcurrency: Int,
     resultSetHoldability: Int
 ): PreparedStatementCacheEntry = try {
+    connection.beforePrepare(sql)
     connection.withSession {
         // SQLite's parser supplies result shape (sqlite3_column_count) independently of write status
         // (sqlite3_stmt_readonly), including WITH/RECURSIVE ... INSERT/UPDATE/DELETE ... RETURNING
@@ -160,7 +161,7 @@ private fun prepareCacheEntry(
         // Result shape is available before execution, even if no rows will match.
         // Text scans serve JDBC connection policies and the simple INSERT/REPLACE generated-key path;
         // they do not decide whether a prepared statement returns rows.
-        database.prepare(sql).use { statement ->
+        database.inspectStatement(sql).let { statement ->
             PreparedStatementCacheEntry(
                 sql,
                 resultSetType,
@@ -168,7 +169,7 @@ private fun prepareCacheEntry(
                 resultSetHoldability,
                 statement.parameterCount,
                 statement.isReadOnly,
-                statement.columnCount > 0
+                statement.columnNames.isNotEmpty()
             )
         }
     }
@@ -370,9 +371,10 @@ internal class JdbcPreparedStatement private constructor(
 
     private fun executeWrite(signal: CancellationSignal): Int {
         return try {
+            connection.beforeStatement(sql, readOnly = false)
             withCancellation(signal, primary = true) {
-                connection.ensureTransaction(isWalCheckpoint)
-                executeBoundUpdate().also { cacheEntry.updateCount = it }
+                connection.withWriteTransaction(isWalCheckpoint) { executeBoundUpdate() }
+                    .also { cacheEntry.updateCount = it }
             }
         } catch (e: OperationCancelledException) {
             throw SQLExceptionMapper.mapCancellation(e)
@@ -435,8 +437,8 @@ internal class JdbcPreparedStatement private constructor(
                 if (database.compileStatement(sql).use { it.isReadOnly }) {
                     throw SQLException("Read-only statements are not allowed in batch execution")
                 }
-                connection.ensureTransaction(isWalCheckpoint)
-                batchRows(sql, batchRows)
+                connection.beforeStatement(sql, readOnly = false)
+                connection.withWriteTransaction { batchRows(sql, batchRows) }
             }
             return cacheEntry.successArray(totalBatchCount)
         } catch (e: Exception) {

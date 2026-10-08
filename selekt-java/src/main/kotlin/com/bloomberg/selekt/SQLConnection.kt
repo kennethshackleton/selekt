@@ -33,12 +33,25 @@ private const val CURSOR_ROW_OVERHEAD_BYTES = 32L
 private const val CURSOR_CELL_OVERHEAD_BYTES = 16L
 private const val CURSOR_FIXED_VALUE_BYTES = 8L
 private const val MAX_UTF16_BYTES_PER_UTF8_BYTE = 2L
+private const val REPLICATED_TRANSACTION_ROLLED_BACK =
+    "SQLite rolled back the replicated transaction; roll it back before executing another statement."
+
+private fun SQLite.requireClusterReplicationSchema(database: DatabaseHandle) {
+    val result = validateClusterReplicationSchema(database)
+    check(result != SQL_CONSTRAINT) {
+        "Cluster replication requires every explicit primary-key column to be NOT NULL; " +
+            "virtual tables are not supported."
+    }
+    if (result != SQL_OK) {
+        throwSQLException(database, "Unable to validate the cluster replication schema")
+    }
+}
 
 /**
  * @since 0.12.1
  */
 @NotThreadSafe
-@Suppress("Detekt.LongParameterList")
+@Suppress("Detekt.LargeClass", "Detekt.LongParameterList")
 internal class SQLConnection(
     path: String,
     private val sqlite: SQLite,
@@ -53,16 +66,26 @@ internal class SQLConnection(
     private val leasedCachedPreparedStatements = Collections.newSetFromMap(
         IdentityHashMap<SQLPreparedStatement, Boolean>()
     )
+    private val statementAuthorizerRequired =
+        configuration.transactionReplicator?.requiresStatementAuthorizer == true
     private var commitListener: SQLTransactionListener? = null
+    private var changeCapture: SessionHandle? = null
+    @Volatile
+    private var clusterTransactionPoisoned = false
+    private var transactionStateCheckSuspensions = 0
 
     @Volatile
     private var checkedOut = false
 
     private val progressHandlerLock = ReentrantLock()
+    // Clustered callers acquire their coordinator lock before this lock, and SQLite acquires its connection mutex
+    // after this lock. Code running while this lock is held must not call back into transaction coordination.
     @GuardedBy("progressHandlerLock")
     private var installedProgressHandlerInstructionCount = 0
     @GuardedBy("progressHandlerLock")
     private var installedProgressHandler: SQLProgressHandler? = null
+    @GuardedBy("progressHandlerLock")
+    private var closed = false
 
     override val isAutoCommit: Boolean
         get() = sqlite.getAutocommit(databaseHandle) != 0
@@ -96,6 +119,9 @@ internal class SQLConnection(
             configuration.foreignKeys?.let { sqlite.exec(databaseHandle, "PRAGMA foreign_keys=${if (it) { 1 } else { 0 }}") }
             sqlite.exec(databaseHandle, "PRAGMA secure_delete=${configuration.secureDelete.name}")
             progressHandlerSetting()?.let { setProgressHandler(it.instructionCount, it.handler) }
+            if (statementAuthorizerRequired) {
+                sqlite.clusterStatementAuthorizer(databaseHandle, true)
+            }
         }.exceptionOrNull()?.let {
             close()
             throw it
@@ -106,19 +132,59 @@ internal class SQLConnection(
         sqlite.walCheckpointV2(databaseHandle, name, mode())
     }
 
+    override fun beginChangeCapture() {
+        check(changeCapture == null) { "A changeset capture is already active." }
+        check(!isAutoCommit) { "Changeset capture requires an active SQLite transaction." }
+        clusterTransactionPoisoned = false
+        withStatementAuthorizerSuspended {
+            sqlite.requireClusterReplicationSchema(databaseHandle)
+            val session = sqlite.createSession(databaseHandle)
+            try {
+                sqlite.enableSessionRowId(session)
+                sqlite.attachSession(session)
+                changeCapture = session
+            } catch (failure: Throwable) {
+                sqlite.deleteSession(session)
+                throw failure
+            }
+        }
+    }
+
+    override fun captureChangeset(): ByteArray {
+        checkClusterTransactionUsable()
+        return withStatementAuthorizerSuspended {
+            sqlite.sessionChangeset(
+                checkNotNull(changeCapture) { "No changeset capture is active." }
+            )
+        }
+    }
+
+    override fun endChangeCapture() {
+        changeCapture?.let(sqlite::deleteSession)
+        changeCapture = null
+        clusterTransactionPoisoned = false
+    }
+
     override fun databaseConfig(op: Int, value: Int) {
         sqlite.databaseConfig(databaseHandle, op, value)
     }
 
     override fun close() {
         progressHandlerLock.withLock {
-            try {
-                optimiseQuietly()
-                setProgressHandler(0, null)
-                sqlite.commitHook(databaseHandle, false, null)
-                sqlite.closeV2(databaseHandle)
-            } finally {
-                preparedStatements.evictAll()
+            if (!closed) {
+                try {
+                    endChangeCapture()
+                    if (statementAuthorizerRequired) {
+                        sqlite.clusterStatementAuthorizer(databaseHandle, false)
+                    }
+                    optimiseQuietly()
+                    setProgressHandler(0, null)
+                    sqlite.commitHook(databaseHandle, false, null)
+                    sqlite.closeV2(databaseHandle)
+                    closed = true
+                } finally {
+                    preparedStatements.evictAll()
+                }
             }
         }
     }
@@ -128,6 +194,10 @@ internal class SQLConnection(
         bindArgs: Array<out Any?>
     ) = withPreparedStatement(sql, bindArgs, SQLPreparedStatement::step)
 
+    override fun executeTrusted(sql: String): Int = withStatementAuthorizerSuspended(sql) {
+        execute(sql)
+    }
+
     override fun executeForBlob(
         name: String,
         table: String,
@@ -136,7 +206,7 @@ internal class SQLConnection(
     ) = longArrayOf(0L).also {
         sqlite.blobOpen(databaseHandle, name, table, column, row, if (isReadOnly) { 0 } else { 1 }, it)
     }.first().let {
-        SQLBlob(sqlite.newBlobHandle(it), sqlite, isReadOnly)
+        SQLBlob(sqlite.newBlobHandle(it), sqlite, isReadOnly, ::checkClusterTransactionUsable)
     }
 
     override fun executeForChangedRowCount(
@@ -547,12 +617,35 @@ internal class SQLConnection(
         step(configuration.busyTimeoutMillis.toLong())
     }
 
-    override fun interrupt() {
-        sqlite.interrupt(databaseHandle)
+    override fun executeTrustedWithRetry(sql: String): Int = withStatementAuthorizerSuspended(sql) {
+        executeWithRetry(sql)
+    }
+
+    override fun forceRollback() = progressHandlerLock.withLock {
+        if (!closed) {
+            clusterTransactionPoisoned = true
+            val listener = commitListener
+            if (listener != null) {
+                sqlite.commitHook(databaseHandle, false, null)
+            }
+            try {
+                sqlite.forceClusterTransactionRollback(databaseHandle)
+            } finally {
+                if (listener != null) {
+                    sqlite.commitHook(databaseHandle, true, nativeCommitListener)
+                }
+            }
+        }
+    }
+
+    override fun interrupt() = progressHandlerLock.withLock {
+        if (!closed) {
+            sqlite.interrupt(databaseHandle)
+        }
     }
 
     override val isInterrupted: Boolean
-        get() = sqlite.isInterrupted(databaseHandle)
+        get() = progressHandlerLock.withLock { !closed && sqlite.isInterrupted(databaseHandle) }
 
     override fun setProgressHandler(instructionCount: Int, handler: SQLProgressHandler?) = progressHandlerLock.withLock {
         sqlite.progressHandler(databaseHandle, instructionCount, handler)
@@ -601,7 +694,7 @@ internal class SQLConnection(
 
     override fun matches(key: String) = preparedStatements.containsKey(key)
 
-    override fun prepare(sql: String) = withPreparedStatement(sql) {
+    override fun prepare(sql: String) = withStatementForClassification(sql) {
         SQLStatementInformation(isReadOnly, parameterCount, columnNames, columnMetadata)
     }
 
@@ -614,13 +707,15 @@ internal class SQLConnection(
         sqlite.databaseReleaseMemory(databaseHandle)
     }
 
-    override fun setTransactionListener(listener: SQLTransactionListener?) {
-        if (listener == null) {
-            commitListener = null
-            sqlite.commitHook(databaseHandle, false, null)
-        } else {
-            sqlite.commitHook(databaseHandle, true, nativeCommitListener)
-            commitListener = listener
+    override fun setTransactionListener(listener: SQLTransactionListener?) = progressHandlerLock.withLock {
+        if (!closed) {
+            if (listener == null) {
+                commitListener = null
+                sqlite.commitHook(databaseHandle, false, null)
+            } else {
+                sqlite.commitHook(databaseHandle, true, nativeCommitListener)
+                commitListener = listener
+            }
         }
     }
 
@@ -668,7 +763,30 @@ internal class SQLConnection(
 
     private fun prepareStatement(sql: String): SQLPreparedStatement {
         val statement = sqlite.prepare(databaseHandle, sql)
-        return SQLPreparedStatement(statement, sql, sqlite, random)
+        return SQLPreparedStatement(
+            statement,
+            sql,
+            sqlite,
+            random,
+            ::checkClusterTransactionUsable,
+            ::detectClusterTransactionRollback
+        )
+    }
+
+    private inline fun <R> withStatementForClassification(
+        sql: String,
+        block: SQLPreparedStatement.() -> R
+    ): R {
+        if (!statementAuthorizerRequired || !isAutoCommit) {
+            return withPreparedStatement(sql, block)
+        }
+        sqlite.clusterStatementClassificationAuthorizer(databaseHandle, true)
+        val statement = try {
+            SQLPreparedStatement(sqlite.prepare(databaseHandle, sql), sql, sqlite, random)
+        } finally {
+            sqlite.clusterStatementClassificationAuthorizer(databaseHandle, false)
+        }
+        return statement.use { it.block() }
     }
 
     private fun releasePreparedStatement(preparedStatement: SQLPreparedStatement) {
@@ -681,6 +799,56 @@ internal class SQLConnection(
             preparedStatement.release()
         }
     }
+
+    private inline fun <T> withStatementAuthorizerSuspended(sql: String? = null, action: () -> T): T {
+        if (!statementAuthorizerRequired) {
+            return action()
+        }
+        return progressHandlerLock.withLock {
+            if (sql?.isTrustedRollbackOrReleaseStatement() != true) {
+                checkClusterTransactionUsable()
+            }
+            ++transactionStateCheckSuspensions
+            try {
+                sqlite.clusterStatementAuthorizer(databaseHandle, false)
+            } catch (failure: Throwable) {
+                --transactionStateCheckSuspensions
+                throw failure
+            }
+            try {
+                action()
+            } finally {
+                // A statement compiled while the policy is suspended must never be reusable by a JDBC caller.
+                sql?.let(preparedStatements::evict)
+                sqlite.clusterStatementAuthorizer(databaseHandle, true)
+                --transactionStateCheckSuspensions
+            }
+        }
+    }
+
+    private fun String.isTrustedRollbackOrReleaseStatement(): Boolean {
+        val statement = trimStart()
+        return statement.equals("ROLLBACK", ignoreCase = true) ||
+            statement.startsWith("ROLLBACK ", ignoreCase = true) ||
+            statement.startsWith("RELEASE ", ignoreCase = true)
+    }
+
+    private fun checkClusterTransactionUsable() {
+        if (changeCapture != null && transactionStateCheckSuspensions == 0 &&
+            clusterTransactionIsUnusable()
+        ) {
+            clusterTransactionPoisoned = true
+            error(REPLICATED_TRANSACTION_ROLLED_BACK)
+        }
+    }
+
+    private fun detectClusterTransactionRollback() {
+        if (changeCapture != null && transactionStateCheckSuspensions == 0 && isAutoCommit) {
+            clusterTransactionPoisoned = true
+        }
+    }
+
+    private fun clusterTransactionIsUnusable() = clusterTransactionPoisoned || isAutoCommit
 
     private fun optimiseQuietly() {
         runCatching {

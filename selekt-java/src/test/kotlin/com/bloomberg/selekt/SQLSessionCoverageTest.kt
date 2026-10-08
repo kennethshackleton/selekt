@@ -19,9 +19,11 @@ package com.bloomberg.selekt
 import com.bloomberg.selekt.exceptions.SelektSQLException
 import com.bloomberg.selekt.pools.TieredObjectPool
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import org.mockito.kotlin.any
@@ -68,7 +70,7 @@ internal class SQLSessionCoverageTest {
         session.releaseSavepoint(automaticName)
         session.endTransaction()
 
-        verify(executor).execute("ROLLBACK TO $automaticName")
+        verify(executor).executeTrusted("ROLLBACK TO $automaticName")
     }
 
     @Test
@@ -286,17 +288,119 @@ internal class SQLSessionCoverageTest {
             listener = null
             Unit
         }
-        whenever(executor.executeWithRetry(any())) doAnswer {
+        whenever(executor.executeTrustedWithRetry(any())) doAnswer {
             if (it.getArgument<String>(0) == "END") {
                 listener?.onCommit()
             }
             0
         }
-        whenever(executor.execute(any(), any<Array<out Any?>>())) doAnswer {
+        whenever(executor.executeTrusted(any())) doAnswer {
             if (it.getArgument<String>(0) == "ROLLBACK") {
                 listener?.onRollback()
             }
             0
+        }
+    }
+
+    @Test
+    fun `replicated commit rolls back speculation and publishes captured changeset`() {
+        val changeset = byteArrayOf(1, 2, 3)
+        whenever(executor.captureChangeset()) doReturn changeset
+        val replicator = TrackingReplicator()
+        whenever(executor.executeTrustedWithRetry("BEGIN IMMEDIATE")) doAnswer {
+            replicator.events += "begin"
+            0
+        }
+        whenever(pool.returnObject(executor)) doAnswer { replicator.events += "return" }
+        val session = SQLSession(pool, transactionReplicator = replicator)
+
+        session.beginImmediateTransaction()
+        assertNotNull(replicator.interrupt).invoke()
+        assertNotNull(replicator.forceRollback).invoke()
+        session.setTransactionSuccessful()
+        session.endTransaction()
+
+        assertEquals(listOf("before", "begin", "connection", "replicate", "after", "return"), replicator.events)
+        assertContentEquals(changeset, replicator.changeset)
+        verify(executor).beginChangeCapture()
+        verify(executor).interrupt()
+        verify(executor).forceRollback()
+        verify(executor).endChangeCapture()
+        verify(executor).executeTrusted("ROLLBACK")
+    }
+
+    @Test
+    fun `aborting a successful replicated transaction discards every savepoint without publishing`() {
+        val replicator = TrackingReplicator()
+        whenever(pool.returnObject(executor)) doAnswer { replicator.events += "return" }
+        val session = SQLSession(pool, transactionReplicator = replicator)
+        session.beginImmediateTransaction()
+        session.setTransactionSuccessful()
+        session.beginImmediateTransaction()
+        session.setSavepoint("pending")
+
+        session.abortTransaction()
+
+        assertFalse(session.inTransaction)
+        assertEquals(listOf("before", "connection", "after", "return"), replicator.events)
+        verify(executor, never()).captureChangeset()
+        verify(executor).executeTrusted("ROLLBACK")
+        verify(executor).endChangeCapture()
+        verify(pool).returnObject(executor)
+    }
+
+    @Test
+    fun `capture failure rolls back speculation and closes replication lifecycle`() {
+        whenever(executor.captureChangeset()) doAnswer { error("capture failed") }
+        val replicator = TrackingReplicator()
+        whenever(pool.returnObject(executor)) doAnswer { replicator.events += "return" }
+        val session = SQLSession(pool, transactionReplicator = replicator)
+
+        session.beginImmediateTransaction()
+        session.setTransactionSuccessful()
+        assertFailsWith<IllegalStateException> { session.endTransaction() }
+
+        assertEquals(listOf("before", "connection", "after", "return"), replicator.events)
+        verify(executor).endChangeCapture()
+        verify(executor).executeTrusted("ROLLBACK")
+    }
+
+    @Test
+    fun `change capture start failure clears replication callbacks before returning the connection`() {
+        whenever(executor.beginChangeCapture()) doAnswer { error("capture start failed") }
+        val replicator = TrackingReplicator()
+        whenever(pool.returnObject(executor)) doAnswer { replicator.events += "return" }
+        val session = SQLSession(pool, transactionReplicator = replicator)
+
+        assertFailsWith<IllegalStateException> { session.beginImmediateTransaction() }
+
+        assertEquals(listOf("before", "connection", "after", "return"), replicator.events)
+        verify(executor).executeTrusted("ROLLBACK")
+    }
+
+    private class TrackingReplicator : SQLTransactionReplicator {
+        val events = mutableListOf<String>()
+        var changeset: ByteArray? = null
+        var interrupt: (() -> Unit)? = null
+        var forceRollback: (() -> Unit)? = null
+
+        override fun beforeTransaction() {
+            events += "before"
+        }
+
+        override fun transactionConnectionAcquired(interrupt: () -> Unit, forceRollback: () -> Unit) {
+            events += "connection"
+            this.interrupt = interrupt
+            this.forceRollback = forceRollback
+        }
+
+        override fun replicate(changeset: ByteArray) {
+            events += "replicate"
+            this.changeset = changeset
+        }
+
+        override fun afterTransaction() {
+            events += "after"
         }
     }
 }

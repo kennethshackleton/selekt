@@ -341,6 +341,7 @@ open class JdbcStatement internal constructor(
         connection.checkWritable()
         return try {
             closeCurrentResultSet()
+            connection.beforePrepare(sql)
             val signal = activateCancellationSignal()
             try {
                 withCancellation(signal, primary = true) {
@@ -361,6 +362,7 @@ open class JdbcStatement internal constructor(
     override fun execute(sql: String): Boolean {
         checkClosed()
         closeCurrentResultSet()
+        connection.beforePrepare(sql)
         val signal = activateCancellationSignal()
         var signalHandedOff = false
         try {
@@ -414,7 +416,8 @@ open class JdbcStatement internal constructor(
         args: Array<Any?>,
         signal: CancellationSignal
     ): ICursor = connection.withSession {
-        checkReadOnlyQuery(sql, args)
+        val readOnly = checkReadOnlyQuery(sql, args)
+        connection.beforeQuery(sql, readOnly)
         if (sql.isWalCheckpoint()) {
             return@withSession withCancellation(signal, primary = true) {
                 queryUpTo(sql, args, 1, signal)
@@ -440,6 +443,7 @@ open class JdbcStatement internal constructor(
         if (connection.isReadOnly && !isReadOnly) {
             connection.checkWritable()
         }
+        connection.beforeQuery(sql, isReadOnly)
         if (isWalCheckpoint) {
             return@withSession withCancellation(signal, primary = true) {
                 queryUpTo(sql, args, 1, signal)
@@ -469,14 +473,17 @@ open class JdbcStatement internal constructor(
     private fun canStreamResults(): Boolean = statementState.resultSetType == ResultSet.TYPE_FORWARD_ONLY &&
         (!connection.isReadOnly || connection.autoCommit)
 
-    private fun checkReadOnlyQuery(sql: String, args: Array<Any?>) {
-        if (connection.isReadOnly) {
-            checkReadOnlySchemaControl(sql)
-            database.compileStatement(sql, args).use { statement ->
-                if (!statement.isReadOnly) {
-                    connection.checkWritable()
-                }
+    private fun checkReadOnlyQuery(sql: String, args: Array<Any?>): Boolean {
+        connection.beforePrepare(sql)
+        checkReadOnlySchemaControl(sql)
+        if (!connection.isReadOnly && !connection.requiresStatementValidation) {
+            return true
+        }
+        return database.compileStatement(sql, args).use { statement ->
+            if (connection.isReadOnly && !statement.isReadOnly) {
+                connection.checkWritable()
             }
+            statement.isReadOnly
         }
     }
 
@@ -501,8 +508,10 @@ open class JdbcStatement internal constructor(
                 lastGeneratedKey = -1L
                 statementState.updateCount = 0
             } else {
-                connection.ensureTransaction(sql)
-                executeWrite(sql, statement)
+                connection.beforeStatement(sql, readOnly = false)
+                connection.withWriteTransaction(sql.isWalCheckpoint()) {
+                    executeWrite(sql, statement)
+                }
             }
             currentResultSet = null
             statementState.updateCount
@@ -690,7 +699,11 @@ open class JdbcStatement internal constructor(
             val signal = activateCancellationSignal()
             try {
                 withCancellation(signal, primary = true) {
-                    executeBatchStatements()
+                    if (connection.autoCommit && connection.requiresStatementValidation) {
+                        connection.withWriteTransaction { executeBatchStatements() }
+                    } else {
+                        executeBatchStatements()
+                    }
                 }
             } catch (e: OperationCancelledException) {
                 throw SQLExceptionMapper.mapCancellation(e)
@@ -741,11 +754,13 @@ open class JdbcStatement internal constructor(
         if (sql.isWalCheckpoint()) {
             throw SQLException("Checkpoints are not allowed in batch execution")
         }
+        connection.beforePrepare(sql)
         database.compileStatement(sql).use {
             if (it.isReadOnly) {
                 throw SQLException("Read-only statements are not allowed in batch execution")
             }
         }
+        connection.beforeStatement(sql, readOnly = false)
     }
 
     override fun setPoolable(poolable: Boolean) {

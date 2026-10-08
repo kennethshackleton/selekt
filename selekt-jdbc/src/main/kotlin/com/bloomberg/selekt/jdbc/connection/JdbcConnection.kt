@@ -16,10 +16,12 @@
 
 package com.bloomberg.selekt.jdbc.connection
 
-import com.bloomberg.selekt.SQLDatabase
-import com.bloomberg.selekt.SQLDatabaseSession
 import com.bloomberg.selekt.CancellationSignal
 import com.bloomberg.selekt.OperationCancelledException
+import com.bloomberg.selekt.SQLDatabase
+import com.bloomberg.selekt.SQLDatabaseSession
+import com.bloomberg.selekt.SQLTransactionReplicator
+import com.bloomberg.selekt.SQLiteTransactionMode
 import com.bloomberg.selekt.StreamingBlobBatch
 import com.bloomberg.selekt.StreamingBlobRow
 import com.bloomberg.selekt.jdbc.SelektConnection
@@ -69,7 +71,8 @@ private const val MAX_RETAINED_WARNINGS = 16
 internal class JdbcConnection(
     private val sharedDatabase: SharedDatabase,
     private val connectionURL: ConnectionURL,
-    private val properties: Properties
+    private val properties: Properties,
+    private val transactionReplicator: SQLTransactionReplicator? = null
 ) : Connection, SelektConnection {
     companion object {
         private val logger: Logger = LoggerFactory.getLogger(JdbcConnection::class.java)
@@ -567,12 +570,14 @@ internal class JdbcConnection(
         checkClosed()
         checkWritable()
         return try {
-            ensureTransaction()
-            withSession {
-                if (cancellationSignal == null) {
-                    this.insertBlobs(batch, rows)
-                } else {
-                    this.insertBlobs(batch, rows, cancellationSignal)
+            beforeStatement(batch.insertSql, readOnly = false)
+            withWriteTransaction {
+                withSession {
+                    if (cancellationSignal == null) {
+                        this.insertBlobs(batch, rows)
+                    } else {
+                        this.insertBlobs(batch, rows, cancellationSignal)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -615,6 +620,39 @@ internal class JdbcConnection(
             }
         }
     }
+
+    internal fun <T> withWriteTransaction(isWalCheckpoint: Boolean = false, block: () -> T): T {
+        checkWritable()
+        return if (autoCommit && transactionReplicator != null && !isWalCheckpoint) {
+            withSession {
+                transact(SQLiteTransactionMode.IMMEDIATE) { block() }
+            }
+        } else {
+            ensureTransaction(isWalCheckpoint)
+            block()
+        }
+    }
+
+    internal fun beforeStatement(sql: String, readOnly: Boolean) {
+        transactionReplicator?.beforeStatement(sql, readOnly)
+    }
+
+    internal fun beforePrepare(sql: String) {
+        transactionReplicator?.beforePrepare(sql)
+    }
+
+    internal fun beforeQuery(sql: String, readOnly: Boolean) {
+        if (!readOnly && transactionReplicator != null) {
+            throw SQLFeatureNotSupportedException(
+                "Mutating clustered JDBC statements must use executeUpdate() or execute().",
+                "0A000"
+            )
+        }
+        beforeStatement(sql, readOnly)
+    }
+
+    internal val requiresStatementValidation: Boolean
+        get() = transactionReplicator != null
 
     internal fun <T> withSession(block: SQLDatabase.() -> T): T {
         checkClosed()

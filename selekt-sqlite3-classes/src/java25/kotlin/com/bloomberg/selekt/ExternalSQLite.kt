@@ -1461,6 +1461,10 @@ internal class ExternalSQLite(
         sqlite3session_delete.invoke(MemorySegment.ofAddress(session))
     }
 
+    override fun clusterSchemaExec(db: Long, sql: String): SQLCode = withSlab { slab ->
+        selekt_cluster_schema_exec.invoke(MemorySegment.ofAddress(db), slab.allocateFrom(sql)) as Int
+    }
+
     override fun changesetValidate(changeset: ByteArray): SQLCode = if (changeset.isEmpty()) {
         SQL_OK
     } else {
@@ -1468,6 +1472,43 @@ internal class ExternalSQLite(
             selekt_changeset_validate.invoke(changeset.size, slab.allocateFromBytes(changeset)) as Int
         }
     }
+
+    override fun changesetApplyStrict(db: Long, changeset: ByteArray): SQLCode = if (changeset.isEmpty()) {
+        SQL_OK
+    } else {
+        withSlab { slab ->
+            selekt_changeset_apply_strict.invoke(
+                MemorySegment.ofAddress(db),
+                changeset.size,
+                slab.allocateFromBytes(changeset)
+            ) as Int
+        }
+    }
+
+    override fun restoreDatabaseFrom(db: Long, sourcePath: String): SQLCode = withSlab { slab ->
+        selekt_restore_database.invoke(
+            MemorySegment.ofAddress(db),
+            slab.allocateFrom(sourcePath)
+        ) as Int
+    }
+
+    override fun clusterStatementAuthorizer(db: Long, enabled: Boolean): SQLCode =
+        selekt_cluster_statement_authorizer.invoke(
+            MemorySegment.ofAddress(db),
+            if (enabled) 1 else 0
+        ) as Int
+
+    override fun clusterStatementClassificationAuthorizer(db: Long, enabled: Boolean): SQLCode =
+        selekt_cluster_statement_classification_authorizer.invoke(
+            MemorySegment.ofAddress(db),
+            if (enabled) 1 else 0
+        ) as Int
+
+    override fun forceClusterTransactionRollback(db: Long): SQLCode =
+        selekt_force_cluster_transaction_rollback.invoke(MemorySegment.ofAddress(db)) as Int
+
+    override fun validateClusterReplicationSchema(db: Long): SQLCode =
+        selekt_validate_cluster_replication_schema.invoke(MemorySegment.ofAddress(db)) as Int
 
     override fun databaseConfig(
         db: Long,
@@ -2250,9 +2291,39 @@ internal class ExternalSQLite(
             symbolLookup.find("sqlite3session_delete").orElseThrow(),
             FunctionDescriptor.ofVoid(ADDRESS)
         )
+        private val selekt_cluster_schema_exec: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_cluster_schema_exec").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS)
+        )
         private val selekt_changeset_validate: MethodHandle = linker.downcallHandle(
             symbolLookup.find("selekt_changeset_validate").orElseThrow(),
             FunctionDescriptor.of(JAVA_INT, JAVA_INT, ADDRESS)
+        )
+        private val selekt_changeset_apply_strict: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_changeset_apply_strict").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT, ADDRESS)
+        )
+        private val selekt_restore_database: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_restore_database").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS)
+        )
+        private val selekt_cluster_statement_authorizer: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_cluster_statement_authorizer").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT),
+            criticalNoHeapOption
+        )
+        private val selekt_cluster_statement_classification_authorizer: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_cluster_statement_classification_authorizer").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT),
+            criticalNoHeapOption
+        )
+        private val selekt_force_cluster_transaction_rollback: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_force_cluster_transaction_rollback").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS)
+        )
+        private val selekt_validate_cluster_replication_schema: MethodHandle = linker.downcallHandle(
+            symbolLookup.find("selekt_validate_cluster_replication_schema").orElseThrow(),
+            FunctionDescriptor.of(JAVA_INT, ADDRESS)
         )
         private val selekt_database_config: MethodHandle = linker.downcallHandle(
             symbolLookup.find("selekt_database_config").orElseThrow(),

@@ -24,6 +24,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.same
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
+import org.mockito.kotlin.never
 import org.mockito.kotlin.whenever
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -120,5 +121,18 @@ internal class SQLBlobTest {
             )
             verify(it, times(1)).blobWrite(eq(blobHandle), eq(offset), same(source), eq(sourceOffset), eq(length))
         }
+    }
+
+    @Test
+    fun writeChecksConnectionStateBeforeNativeAccess() {
+        val sqlite = mock<SQLite>()
+        val failure = IllegalStateException("replicated transaction was revoked")
+        val blob = SQLBlob(BlobHandle(42L), sqlite, false) { throw failure }
+
+        assertFailsWith<IllegalStateException> {
+            blob.write(0, byteArrayOf(1), 0, 1)
+        }
+
+        verify(sqlite, never()).blobWrite(any<BlobHandle>(), any(), any(), any(), any())
     }
 }

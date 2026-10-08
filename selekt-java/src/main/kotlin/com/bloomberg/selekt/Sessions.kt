@@ -41,10 +41,11 @@ private class FixedSQLSessionProvider(
 
 internal class ThreadLocalSession(
     private val pool: SQLExecutorPool,
-    private val useNativeListeners: Boolean = false
+    private val useNativeListeners: Boolean = false,
+    private val transactionReplicator: SQLTransactionReplicator? = null
 ) : SQLSessionProvider {
     private val threadLocal = object : ThreadLocal<SQLSession>() {
-        override fun initialValue() = SQLSession(pool, useNativeListeners)
+        override fun initialValue() = SQLSession(pool, useNativeListeners, transactionReplicator = transactionReplicator)
     }
 
     private val overrideSession = ThreadLocal<SQLSession?>()
@@ -59,7 +60,8 @@ internal class ThreadLocalSession(
         pool,
         useNativeListeners,
         beforePrimaryConnectionAccess,
-        onTransactionStateChanged
+        onTransactionStateChanged,
+        transactionReplicator
     )
 
     /**
@@ -125,7 +127,8 @@ internal class SQLSession(
     pool: SQLExecutorPool,
     private val useNativeListeners: Boolean = false,
     beforePrimaryConnectionAccess: () -> Unit = {},
-    private val onTransactionStateChanged: (Boolean) -> Unit = {}
+    private val onTransactionStateChanged: (Boolean) -> Unit = {},
+    private val transactionReplicator: SQLTransactionReplicator? = null
 ) : Session<String, CloseableSQLExecutor>(pool, beforePrimaryConnectionAccess), ISQLTransactor {
     private val state = SQLSessionState()
 
@@ -252,8 +255,8 @@ internal class SQLSession(
             if (!it.successful) {
                 execute(true) { executor ->
                     executor.runCatching {
-                        execute("ROLLBACK TO ${it.name}")
-                        execute("RELEASE ${it.name}")
+                        executeTrusted("ROLLBACK TO ${it.name}")
+                        executeTrusted("RELEASE ${it.name}")
                     }
                 }
             }
@@ -314,7 +317,7 @@ internal class SQLSession(
         if (oldSavepointStack.isNotEmpty()) {
             execute(true) {
                 oldSavepointStack.forEach { savepointInfo ->
-                    it.execute("SAVEPOINT ${savepointInfo.name}")
+                    it.executeTrusted("SAVEPOINT ${savepointInfo.name}")
                 }
             }
         }
@@ -325,7 +328,7 @@ internal class SQLSession(
         checkInTransaction()
         val savepointName = name?.also(::requireSafeSavepointName) ?: "sp_user_${state.savepointStack.size}"
         execute(true) {
-            it.execute("SAVEPOINT $savepointName")
+            it.executeTrusted("SAVEPOINT $savepointName")
         }
         state.savepointStack.add(SavepointInfo(savepointName, successful = false, automatic = false))
         return savepointName
@@ -337,7 +340,7 @@ internal class SQLSession(
         val index = state.savepointStack.indexOfLast { it.name == name }
         check(index >= 0) { "Savepoint $name not found" }
         execute(true) {
-            it.execute("ROLLBACK TO $name")
+            it.executeTrusted("ROLLBACK TO $name")
         }
         while (state.savepointStack.size > index + 1) {
             state.savepointStack.removeLast()
@@ -352,7 +355,7 @@ internal class SQLSession(
             return
         }
         execute(true) {
-            it.execute("RELEASE $name")
+            it.executeTrusted("RELEASE $name")
         }
         while (state.savepointStack.size > index) {
             state.savepointStack.removeLast()
@@ -402,7 +405,7 @@ internal class SQLSession(
         } else {
             SavepointInfo("sp_auto_${state.savepointStack.size}").let {
                 execute(true) { executor ->
-                    executor.execute("SAVEPOINT ${it.name}")
+                    executor.executeTrusted("SAVEPOINT ${it.name}")
                 }
                 state.savepointStack.add(it)
             }
@@ -414,8 +417,19 @@ internal class SQLSession(
         listener: SQLTransactionListener?,
         permits: Int = 1
     ) {
-        retain(true, sql, permits).runCatching {
-            executeWithRetry(sql)
+        transactionReplicator?.beforeTransaction()
+        val executor = try {
+            retain(true, sql, permits)
+        } catch (failure: Throwable) {
+            runCatching { transactionReplicator?.afterTransaction() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+        executor.runCatching {
+            executeTrustedWithRetry(sql)
+            if (transactionReplicator != null) {
+                transactionReplicator.transactionConnectionAcquired(executor::interrupt, executor::forceRollback)
+                beginChangeCapture()
+            }
             state.inOuterTransaction = true
             onTransactionStateChanged(true)
             listener?.let {
@@ -426,6 +440,7 @@ internal class SQLSession(
                 it.onBegin()
             }
         }.exceptionOrNull()?.let {
+            runCatching { executor.endChangeCapture() }.exceptionOrNull()?.let(it::addSuppressed)
             rollbackQuietly()
             if (useNativeListeners && state.transactionListener != null) {
                 runCatching {
@@ -436,21 +451,30 @@ internal class SQLSession(
             }
             state.clear()
             runCatching { onTransactionStateChanged(false) }.exceptionOrNull()?.let(it::addSuppressed)
+            runCatching { transactionReplicator?.afterTransaction() }.exceptionOrNull()?.let(it::addSuppressed)
             runCatching { release(permits) }.exceptionOrNull()?.let(it::addSuppressed)
             throw it
         }
         state.transactionSql = sql
     }
 
+    @Suppress("NestedBlockDepth")
     private fun internalEnd(permits: Int = 1, successful: Boolean = state.outerSuccessful) {
         try {
             if (successful) {
-                commit()
+                if (transactionReplicator == null) {
+                    commit()
+                } else {
+                    replicate()
+                }
             } else {
                 rollbackQuietly()
             }
         } finally {
             try {
+                if (transactionReplicator != null) {
+                    execute(false) { it.endChangeCapture() }
+                }
                 if (useNativeListeners && state.transactionListener != null) {
                     execute(false) {
                         it.setTransactionListener(null)
@@ -461,10 +485,26 @@ internal class SQLSession(
                 try {
                     onTransactionStateChanged(false)
                 } finally {
-                    release(permits)
+                    try {
+                        transactionReplicator?.afterTransaction()
+                    } finally {
+                        release(permits)
+                    }
                 }
             }
         }
+    }
+
+    private fun replicate() {
+        val captured = runCatching {
+            execute(true) { it.captureChangeset() }
+        }
+        captured.exceptionOrNull()?.let { failure ->
+            runCatching(::rollback).exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+        rollback()
+        checkNotNull(transactionReplicator).replicate(captured.getOrThrow())
     }
 
     private fun commit() {
@@ -473,7 +513,7 @@ internal class SQLSession(
                 if (!useNativeListeners) {
                     state.transactionListener?.onCommit()
                 }
-                it.executeWithRetry("END")
+                it.executeTrustedWithRetry("END")
             }.exceptionOrNull()?.let {
                 rollbackQuietly()
                 throw it
@@ -488,7 +528,7 @@ internal class SQLSession(
                     state.transactionListener?.onRollback()
                 }
             } finally {
-                it.execute("ROLLBACK")
+                it.executeTrusted("ROLLBACK")
             }
         }
     }

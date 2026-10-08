@@ -39,7 +39,9 @@ nav:
   - 'Getting started':
     - 'Android': getting_started_android.md
     - 'JDBC': getting_started_jdbc.md
+    - 'Cluster': getting_started_cluster.md
   - 'Supply chain': supply_chain.md
+  - 'Experimental cluster': selekt_cluster.md
   - 'Benchmarks':
     - 'Android': benchmarks_android.md
     - 'JDBC': benchmarks_jdbc.md

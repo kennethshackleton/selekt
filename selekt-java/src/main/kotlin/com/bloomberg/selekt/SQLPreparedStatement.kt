@@ -31,7 +31,9 @@ internal class SQLPreparedStatement(
     private val statement: StatementHandle,
     val sql: String,
     private val sqlite: SQLite,
-    private val random: IRandom
+    private val random: IRandom,
+    private val beforeStep: () -> Unit = {},
+    private val afterStep: () -> Unit = {}
 ) : SharedCloseable() {
     val columnCount = sqlite.columnCount(statement)
 
@@ -178,7 +180,9 @@ internal class SQLPreparedStatement(
         maxRows: Int,
         countAllRows: Boolean,
         maxBytes: Int
-    ) = sqlite.fillCursorWindow(statement, startRow, maxRows, countAllRows, maxBytes)
+    ) = guardedStep {
+        sqlite.fillCursorWindow(statement, startRow, maxRows, countAllRows, maxBytes)
+    }
 
     fun isBusy() = sqlite.statementBusy(statement) != 0
 
@@ -190,14 +194,16 @@ internal class SQLPreparedStatement(
         sqlite.resetAndClearBindings(statement)
     }
 
-    fun step() = sqlite.step(statement)
+    fun step() = guardedStep { sqlite.step(statement) }
 
     fun step(intervalMillis: Long): SQLCode {
         require(intervalMillis > -1L) { "Interval must be non-negative." }
         return stepUntil(deadlineNanos = System.nanoTime() + intervalMillis * NANOS_PER_MILLI)
     }
 
-    private tailrec fun stepUntil(deadlineNanos: Long): SQLCode = when (sqlite.stepWithoutThrowing(statement)) {
+    private tailrec fun stepUntil(deadlineNanos: Long): SQLCode = when (guardedStep {
+        sqlite.stepWithoutThrowing(statement)
+    }) {
         SQL_ROW -> SQL_ROW
         SQL_DONE -> SQL_DONE
         SQL_BUSY -> {
@@ -217,6 +223,15 @@ internal class SQLPreparedStatement(
     }
 
     private fun Long.nextRandom() = random.nextLong(this)
+
+    private inline fun <T> guardedStep(action: () -> T): T {
+        beforeStep()
+        return try {
+            action()
+        } finally {
+            afterStep()
+        }
+    }
 
     private fun resolveParameterIndex(name: String): Int = sqlite.bindParameterIndex(statement, name).also {
         require(it > 0) { "Named parameter '$name' not found in SQL statement." }

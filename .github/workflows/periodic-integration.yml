@@ -62,4 +62,15 @@ jobs:
           sudo cp ../../include/mimalloc.h /usr/local/include/mimalloc.h
       - name: 'Integration tests'
         run: |
-          ./gradlew integrationTest
+          ./gradlew integrationTest -Pselekt.jepsen.profile=stress
+      - name: 'Archive cluster fault histories and replica logs'
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: raft-jepsen-histories
+          path: |
+            selekt-cluster-jdbc/build/reports/jepsen
+            selekt-cluster-jdbc/build/reports/tests/integrationTest
+            selekt-cluster-jdbc/build/test-results/integrationTest
+          if-no-files-found: ignore
+          retention-days: 14

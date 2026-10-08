@@ -425,8 +425,9 @@ internal class SQLStatement private constructor(
         )
 }
 
+/** Metadata obtained by compiling, but not executing, one SQLite statement. */
 @Suppress("UseDataClass")
-internal class SQLStatementInformation(
+class SQLStatementInformation(
     val isReadOnly: Boolean,
     val parameterCount: Int,
     val columnNames: Array<out String>,

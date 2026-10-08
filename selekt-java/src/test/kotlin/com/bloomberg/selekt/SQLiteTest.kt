@@ -458,6 +458,22 @@ internal class SQLiteTest {
     }
 
     @Test
+    fun `clusterStatementAuthorizer with DatabaseHandle succeeds`() {
+        whenever(externalSqlite.clusterStatementAuthorizer(DATABASE_HANDLE, true)) doReturn SQL_OK
+        sqlite.clusterStatementAuthorizer(DATABASE_HANDLE, true)
+        verify(externalSqlite).clusterStatementAuthorizer(DATABASE_HANDLE, true)
+    }
+
+    @Test
+    fun `forceClusterTransactionRollback with DatabaseHandle succeeds`() {
+        whenever(externalSqlite.forceClusterTransactionRollback(DATABASE_HANDLE)) doReturn SQL_OK
+
+        sqlite.forceClusterTransactionRollback(DATABASE_HANDLE)
+
+        verify(externalSqlite).forceClusterTransactionRollback(DATABASE_HANDLE)
+    }
+
+    @Test
     fun `databaseHandle with StatementHandle delegates`() {
         whenever(externalSqlite.databaseHandle(STATEMENT_HANDLE)) doReturn DB_POINTER
         assertEquals(DB_POINTER, sqlite.databaseHandle(STATEMENT_HANDLE))

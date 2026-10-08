@@ -777,6 +777,43 @@ internal class IExternalSQLiteTest {
     }
 
     @Test
+    fun `clusterStatementAuthorizer with DatabaseHandle delegates`() {
+        val db = 123L
+        val dbHandle = DatabaseHandle(db)
+        val sqlite = mock<IExternalSQLite> {
+            on { clusterStatementAuthorizer(any<Long>(), any()) }.thenReturn(SQL_OK)
+            on { clusterStatementAuthorizer(any<DatabaseHandle>(), any()) }.thenCallRealMethod()
+        }
+
+        assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(dbHandle, true))
+        verify(sqlite).clusterStatementAuthorizer(db, true)
+    }
+
+    @Test
+    fun `clusterStatementClassificationAuthorizer with DatabaseHandle delegates`() {
+        val db = 123L
+        val dbHandle = DatabaseHandle(db)
+        val sqlite = mock<IExternalSQLite> {
+            on { clusterStatementClassificationAuthorizer(any<Long>(), any()) }.thenReturn(SQL_OK)
+            on { clusterStatementClassificationAuthorizer(any<DatabaseHandle>(), any()) }.thenCallRealMethod()
+        }
+
+        assertEquals(SQL_OK, sqlite.clusterStatementClassificationAuthorizer(dbHandle, true))
+        verify(sqlite).clusterStatementClassificationAuthorizer(db, true)
+    }
+
+    @Test
+    fun `forceClusterTransactionRollback with DatabaseHandle delegates`() {
+        val sqlite = mock<IExternalSQLite> {
+            on { forceClusterTransactionRollback(any<Long>()) }.thenReturn(SQL_OK)
+            on { forceClusterTransactionRollback(any<DatabaseHandle>()) }.thenCallRealMethod()
+        }
+
+        assertEquals(SQL_OK, sqlite.forceClusterTransactionRollback(dbHandle))
+        verify(sqlite).forceClusterTransactionRollback(db)
+    }
+
+    @Test
     fun `databaseHandle with StatementHandle delegates`() {
         val sqlite = mock<IExternalSQLite> {
             on { databaseHandle(any<Long>()) }.thenReturn(db)

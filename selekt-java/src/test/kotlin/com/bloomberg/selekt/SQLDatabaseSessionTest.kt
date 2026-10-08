@@ -57,7 +57,7 @@ internal class SQLDatabaseSessionTest {
         fixture.session.close()
 
         assertFalse(fixture.sqlSession.inTransaction)
-        verify(fixture.executor).execute("ROLLBACK")
+        verify(fixture.executor).executeTrusted("ROLLBACK")
         verify(fixture.pool).returnObject(fixture.executor)
         verify(fixture.database).release()
     }
@@ -71,8 +71,8 @@ internal class SQLDatabaseSessionTest {
         fixture.session.close()
 
         assertFalse(fixture.sqlSession.inTransaction)
-        verify(fixture.executor).execute("ROLLBACK")
-        verify(fixture.executor, never()).executeWithRetry("END")
+        verify(fixture.executor).executeTrusted("ROLLBACK")
+        verify(fixture.executor, never()).executeTrustedWithRetry("END")
         verify(fixture.pool).returnObject(fixture.executor)
     }
 
@@ -96,7 +96,7 @@ internal class SQLDatabaseSessionTest {
         fixture.session.close()
         fixture.session.close()
 
-        verify(fixture.executor).execute("ROLLBACK")
+        verify(fixture.executor).executeTrusted("ROLLBACK")
         verify(fixture.pool).returnObject(fixture.executor)
         verify(fixture.database).release()
     }
@@ -111,7 +111,7 @@ internal class SQLDatabaseSessionTest {
         assertSame(failure, assertFailsWith<IllegalStateException> { fixture.session.close() })
 
         assertFalse(fixture.sqlSession.inTransaction)
-        verify(fixture.executor).execute("ROLLBACK")
+        verify(fixture.executor).executeTrusted("ROLLBACK")
         verify(fixture.pool).returnObject(fixture.executor)
         verify(fixture.database).release()
         fixture.session.close()

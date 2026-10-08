@@ -1,0 +1,98 @@
+// Copyright 2026 Bloomberg Finance L.P.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package com.bloomberg.selekt.cluster.protocol;
+
+option java_multiple_files = true;
+option java_package = "com.bloomberg.selekt.cluster.internal.protocol";
+option java_outer_classname = "SelektClusterProtocol";
+
+message ReplicatedOperation {
+  uint32 protocol_version = 1;
+  string cluster_id = 2;
+  bytes database_generation_id = 3;
+  bytes request_id = 4;
+  // Set by the Raft leader immediately before the operation is appended. Clients must leave this unset.
+  uint64 leader_timestamp_epoch_millis = 5;
+  // Retention policy selected by the leader for this ordered operation. Clients must leave these unset.
+  uint64 request_retention_entries = 6;
+  uint64 work_claim_retention_entries = 7;
+  // Operation limits selected by the leader; replicas validate committed entries against these. Clients must leave these unset.
+  uint64 maximum_transaction_bytes = 8;
+  uint64 maximum_work_claim_lease_millis = 9;
+
+  oneof payload {
+    TransactionChangeset transaction_changeset = 10;
+    SchemaCommand schema_command = 11;
+    WorkClaimCommand work_claim = 12;
+  }
+}
+
+message TransactionChangeset {
+  bytes changeset = 1;
+  bytes deterministic_result = 2;
+  uint64 expected_schema_version = 3;
+  uint64 base_applied_term = 4;
+  uint64 base_applied_index = 5;
+}
+
+message SchemaCommand {
+  uint64 expected_schema_version = 1;
+  uint64 target_schema_version = 2;
+  string sql = 3;
+}
+
+message WorkClaimCommand {
+  string key = 1;
+  string owner = 2;
+  uint64 fencing_token = 3;
+  // Requested lease length. The state machine derives the absolute expiry from the leader timestamp.
+  uint64 lease_duration_millis = 4;
+  bytes completed_value = 5;
+  WorkClaimAction action = 6;
+}
+
+enum WorkClaimAction {
+  GET_OR_CLAIM = 0;
+  COMPLETE = 1;
+  RELEASE = 2;
+}
+
+message WorkClaimResult {
+  WorkClaimStatus status = 1;
+  string key = 2;
+  string owner = 3;
+  uint64 fencing_token = 4;
+  uint64 expires_at_epoch_millis = 5;
+  bytes completed_value = 6;
+}
+
+enum WorkClaimStatus {
+  CLAIMED = 0;
+  HELD = 1;
+  COMPLETED = 2;
+  RELEASED = 3;
+  REJECTED = 4;
+}
+
+message OperationResult {
+  uint32 protocol_version = 1;
+  bytes request_id = 2;
+  uint64 applied_term = 3;
+  uint64 applied_index = 4;
+  bytes deterministic_result = 5;
+  string error = 6;
+}

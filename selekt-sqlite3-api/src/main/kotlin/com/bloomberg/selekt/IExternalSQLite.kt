@@ -626,10 +626,57 @@ interface IExternalSQLite {
     fun sessionDelete(session: SessionHandle): Unit = sessionDelete(session.pointer)
 
     /**
+     * Executes exactly one replicated schema command under the cluster schema authorizer. Returns `SQLITE_AUTH` for a
+     * statement other than a single CREATE, ALTER, DROP or REINDEX of application tables, indexes or views, and
+     * `SQLITE_MISUSE` for empty text or text containing further statements.
+     */
+    fun clusterSchemaExec(db: Long, sql: String): SQLCode
+
+    /**
      * Checks that every record of [changeset] parses, without consulting a database. Returns `SQLITE_OK` for a
      * well-formed changeset or patchset, and an error code such as `SQLITE_CORRUPT` otherwise.
      */
     fun changesetValidate(changeset: ByteArray): SQLCode
+
+    /** Applies a changeset, rejecting unknown or non-application tables and aborting on every conflict. */
+    fun changesetApplyStrict(db: Long, changeset: ByteArray): SQLCode
+
+    fun changesetApplyStrict(db: DatabaseHandle, changeset: ByteArray): SQLCode =
+        changesetApplyStrict(db.pointer, changeset)
+
+    /** Atomically replaces the contents of [db] from a SQLite database file using the online backup API. */
+    fun restoreDatabaseFrom(db: Long, sourcePath: String): SQLCode
+
+    fun restoreDatabaseFrom(db: DatabaseHandle, sourcePath: String): SQLCode =
+        restoreDatabaseFrom(db.pointer, sourcePath)
+
+    /** Enables or disables Selekt's fixed clustered-statement authorizer on [db]. */
+    fun clusterStatementAuthorizer(db: Long, enabled: Boolean): SQLCode
+
+    fun clusterStatementAuthorizer(db: DatabaseHandle, enabled: Boolean): SQLCode =
+        clusterStatementAuthorizer(db.pointer, enabled)
+
+    /**
+     * Enables the clustered authorizer's non-executable classification mode, or restores normal clustered
+     * enforcement when disabled. Classification permits application DML to be compiled outside a transaction while
+     * retaining every other clustered-statement restriction.
+     */
+    fun clusterStatementClassificationAuthorizer(db: Long, enabled: Boolean): SQLCode
+
+    fun clusterStatementClassificationAuthorizer(db: DatabaseHandle, enabled: Boolean): SQLCode =
+        clusterStatementClassificationAuthorizer(db.pointer, enabled)
+
+    /** Interrupts any running operation and rolls back the active clustered transaction on a FULLMUTEX connection. */
+    fun forceClusterTransactionRollback(db: Long): SQLCode
+
+    fun forceClusterTransactionRollback(db: DatabaseHandle): SQLCode =
+        forceClusterTransactionRollback(db.pointer)
+
+    /** Validates that every application table can be represented by a SQLite Session changeset. */
+    fun validateClusterReplicationSchema(db: Long): SQLCode
+
+    fun validateClusterReplicationSchema(db: DatabaseHandle): SQLCode =
+        validateClusterReplicationSchema(db.pointer)
 
     fun databaseConfig(db: Long, op: Int, value: Int): Int
 

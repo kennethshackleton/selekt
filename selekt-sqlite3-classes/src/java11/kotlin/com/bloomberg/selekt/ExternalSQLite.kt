@@ -353,7 +353,21 @@ internal class ExternalSQLite(
 
     external override fun sessionDelete(session: Long)
 
+    external override fun clusterSchemaExec(db: Long, sql: String): SQLCode
+
     external override fun changesetValidate(changeset: ByteArray): SQLCode
+
+    external override fun changesetApplyStrict(db: Long, changeset: ByteArray): SQLCode
+
+    external override fun restoreDatabaseFrom(db: Long, sourcePath: String): SQLCode
+
+    external override fun clusterStatementAuthorizer(db: Long, enabled: Boolean): SQLCode
+
+    external override fun clusterStatementClassificationAuthorizer(db: Long, enabled: Boolean): SQLCode
+
+    external override fun forceClusterTransactionRollback(db: Long): SQLCode
+
+    external override fun validateClusterReplicationSchema(db: Long): SQLCode
 
     external override fun databaseConfig(db: Long, op: Int, value: Int): Int
 

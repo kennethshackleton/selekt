@@ -97,7 +97,7 @@ jobs:
 
       - name: 'Run JVM fuzzing campaign'
         run: >-
-          ./gradlew :selekt-jdbc:jvmFuzz
+          ./gradlew :selekt-jdbc:jvmFuzz :selekt-cluster:jvmFuzz :selekt-cluster-jdbc:jvmFuzz
           -Pselekt.fuzz.profile="$FUZZ_PROFILE"
           -x integrationTest
 
@@ -111,5 +111,13 @@ jobs:
             selekt-jdbc/build/Crash_*
             selekt-jdbc/build/test-results/jvmFuzz*
             selekt-jdbc/build/reports/tests/jvmFuzz*
+            selekt-cluster/build/crash-*
+            selekt-cluster/build/Crash_*
+            selekt-cluster/build/test-results/jvmFuzz*
+            selekt-cluster/build/reports/tests/jvmFuzz*
+            selekt-cluster-jdbc/build/crash-*
+            selekt-cluster-jdbc/build/Crash_*
+            selekt-cluster-jdbc/build/test-results/jvmFuzz*
+            selekt-cluster-jdbc/build/reports/tests/jvmFuzz*
           if-no-files-found: ignore
           retention-days: 14

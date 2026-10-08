@@ -93,7 +93,14 @@ data class DatabaseConfiguration(
      * upper bound; SQLite caps it to the native build or platform limit, including on 32-bit builds.
      * SQLCipher does not memory map encrypted database pages.
      */
-    val mmapSizeBytes: Long? = null
+    val mmapSizeBytes: Long? = null,
+    /**
+     * Optional external transaction replication coordinator.
+     *
+     * When present, successful write transactions are captured as SQLite changesets,
+     * rolled back locally, and committed through this coordinator.
+     */
+    val transactionReplicator: SQLTransactionReplicator? = null
 ) {
     init {
         require(borrowWaitTimeoutMillis >= -1L) {

@@ -124,7 +124,11 @@ class SQLDatabase(
         }
         connectionPool = pool
         connectionFactory = factory
-        session = ThreadLocalSession(connectionPool, configuration.useNativeTransactionListeners)
+        session = ThreadLocalSession(
+            connectionPool,
+            configuration.useNativeTransactionListeners,
+            configuration.transactionReplicator
+        )
     }
 
     companion object {
@@ -288,6 +292,14 @@ class SQLDatabase(
         SQLRawStatement.prepare(session(), sql)
     }
 
+    /** Compiles [sql] for metadata only; the compiled native statement is finalized before this method returns. */
+    @JvmSynthetic
+    fun inspectStatement(@TrustedSql sql: String): SQLStatementInformation = pledge {
+        session().execute(sql.resolvedSqlStatementType().isPredictedWrite, sql) {
+            it.prepare(sql)
+        }
+    }
+
     override fun delete(
         table: String,
         @TrustedSql whereClause: String,
@@ -320,7 +332,7 @@ class SQLDatabase(
     @JvmSynthetic
     fun configureForeignKeys(enabled: Boolean): Unit = pledge {
         session().execute(true) { executor ->
-            executor.execute("PRAGMA foreign_keys = ${if (enabled) { 1 } else { 0 } }")
+            executor.executeTrusted("PRAGMA foreign_keys = ${if (enabled) { 1 } else { 0 } }")
         }
     }
 

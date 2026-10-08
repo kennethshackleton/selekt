@@ -5,6 +5,8 @@ benchmark = "1.5.0"
 hibernate = "6.6.59.Final"
 jmh = "1.37"
 lint = "31.5.2"
+protobuf = "4.33.5"
+ratis = "3.3.1"
 room = "2.8.5"
 
 [libraries]
@@ -51,8 +53,15 @@ kotlinx-coroutines-bom = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-bo
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core" }
 mockito-core = { module = "org.mockito:mockito-core", version = "5.24.0" }
 mockito-kotlin = { module = "org.mockito.kotlin:mockito-kotlin", version = "6.4.0" }
+protobuf-java = { module = "com.google.protobuf:protobuf-java", version.ref = "protobuf" }
+ratis-bom = { module = "org.apache.ratis:ratis-bom", version.ref = "ratis" }
+ratis-client = { module = "org.apache.ratis:ratis-client" }
+ratis-grpc = { module = "org.apache.ratis:ratis-grpc" }
+ratis-metrics-default = { module = "org.apache.ratis:ratis-metrics-default" }
+ratis-server = { module = "org.apache.ratis:ratis-server" }
 robolectric-android-all = { module = "org.robolectric:android-all", version = "12.1-robolectric-8229987" }
 slf4j-api = { module = "org.slf4j:slf4j-api", version = "2.0.17" }
+slf4j-simple = { module = "org.slf4j:slf4j-simple", version = "2.0.17" }
 xerial-sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version = "3.53.4.0" }
 
 [bundles]
@@ -72,6 +81,7 @@ jmh = { id = "me.champeau.jmh", version = "0.7.3" }
 kover = { id = "org.jetbrains.kotlinx.kover", version = "0.9.8" }
 ksp = { id = "com.google.devtools.ksp", version = "2.3.4" }
 nmcp = { id = "com.gradleup.nmcp.aggregation", version = "1.6.2" }
+protobuf = { id = "com.google.protobuf", version = "0.9.6" }
 qodana = { id = "org.jetbrains.qodana", version = "0.1.12" }
 sigstore = { id = "dev.sigstore.sign", version = "2.4.0" }
 undercouch-download = { id = "de.undercouch.download", version = "5.4.0" }

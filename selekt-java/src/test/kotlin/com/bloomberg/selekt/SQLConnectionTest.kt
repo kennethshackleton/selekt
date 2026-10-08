@@ -17,6 +17,9 @@
 package com.bloomberg.selekt
 
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.stream.Stream
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -28,6 +31,7 @@ import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.isNull
+import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
@@ -241,6 +245,40 @@ internal class SQLConnectionTest {
     }
 
     @Test
+    fun `trusted execution suspends authorizer and evicts statements compiled while suspended`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        var nextStatement = 40L
+        whenever(prepareV2(any<Long>(), any<String>(), any<LongArray>())) doAnswer {
+            (it.arguments[2] as LongArray)[0] = ++nextStatement
+            SQL_OK
+        }
+        whenever(step(any<Long>())) doReturn SQL_DONE
+        whenever(stepWithoutThrowing(any<Long>())) doReturn SQL_DONE
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            connection.executeTrusted("END")
+            connection.executeTrustedWithRetry("ROLLBACK")
+            connection.execute("END")
+
+            verify(this@run, times(2)).prepareV2(eq(DB), eq("END"), any())
+            verify(this@run).finalize(41L)
+            verify(this@run).finalize(42L)
+            verify(this@run, times(3)).clusterStatementAuthorizer(DatabaseHandle(DB), true)
+            verify(this@run, times(2)).clusterStatementAuthorizer(DatabaseHandle(DB), false)
+        }
+        verify(this@run, times(3)).clusterStatementAuthorizer(DatabaseHandle(DB), false)
+    }
+
+    @Test
     fun prepareChecksNull(): Unit = sqlite.run {
         whenever(openV2(any(), any(), any())) doAnswer {
             (it.arguments[2] as LongArray)[0] = 42L
@@ -286,6 +324,40 @@ internal class SQLConnectionTest {
         SQLConnection("file::memory:", this, databaseConfiguration, 0, CommonThreadLocalRandom, null).use {
             it.interrupt()
             verify(this@run, times(1)).interrupt(eq(DB))
+        }
+    }
+
+    @Test
+    fun crossThreadControlsAreNoOpsAfterClose(): Unit = sqlite.run {
+        val connection = SQLConnection("file::memory:", this, databaseConfiguration, 0, CommonThreadLocalRandom, null)
+
+        connection.close()
+        connection.close()
+        connection.interrupt()
+        connection.forceRollback()
+
+        assertFalse(connection.isInterrupted)
+        verify(this, times(1)).closeV2(eq(DB))
+        verify(this, never()).interrupt(eq(DB))
+        verify(this, never()).forceClusterTransactionRollback(any<DatabaseHandle>())
+        verify(this, never()).isInterrupted(eq(DB))
+    }
+
+    @Test
+    fun forceRollbackSuppressesAndRestoresNativeTransactionListener(): Unit = sqlite.run {
+        val listener = mock<SQLTransactionListener>()
+        SQLConnection("file::memory:", this, databaseConfiguration, 0, CommonThreadLocalRandom, null).use { connection ->
+            connection.setTransactionListener(listener)
+
+            connection.forceRollback()
+
+            inOrder(this@run) {
+                verify(this@run).commitHook(eq(DB), eq(true), any())
+                verify(this@run).commitHook(eq(DB), eq(false), isNull())
+                verify(this@run).forceClusterTransactionRollback(DatabaseHandle(DB))
+                verify(this@run).commitHook(eq(DB), eq(true), any())
+            }
+            verify(listener, never()).onRollback()
         }
     }
 
@@ -940,6 +1012,227 @@ internal class SQLConnectionTest {
             it.databaseConfig(1010, 1)
             verify(this@run, times(1)).databaseConfig(eq(DB), eq(1010), eq(1))
         }
+    }
+
+    @Test
+    fun `changeset serialization suspends and restores the statement authorizer`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        val session = SessionHandle(7L)
+        val changeset = byteArrayOf(1, 2, 3)
+        whenever(createSession(DatabaseHandle(DB))) doReturn session
+        whenever(sessionChangeset(session)) doReturn changeset
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            connection.beginChangeCapture()
+            assertSame(changeset, connection.captureChangeset())
+            verify(this@run, times(2)).clusterStatementAuthorizer(DatabaseHandle(DB), false)
+            verify(this@run, times(3)).clusterStatementAuthorizer(DatabaseHandle(DB), true)
+        }
+    }
+
+    @Test
+    fun `forced rollback poisons trusted statements across threads`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        val session = SessionHandle(7L)
+        whenever(createSession(DatabaseHandle(DB))) doReturn session
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            connection.beginChangeCapture()
+            connection.forceRollback()
+
+            val failure = assertFailsWith<IllegalStateException> {
+                connection.executeTrusted("SAVEPOINT safe_name")
+            }
+            assertTrue(failure.message.orEmpty().contains("rolled back"))
+        }
+
+        verify(this@run, never()).exec(DatabaseHandle(DB), "SAVEPOINT safe_name")
+    }
+
+    @Test
+    fun `forced rollback poison permits trusted transaction cleanup`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        val session = SessionHandle(7L)
+        var nextStatement = 40L
+        whenever(createSession(DatabaseHandle(DB))) doReturn session
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+        whenever(prepareV2(any<Long>(), any<String>(), any<LongArray>())) doAnswer {
+            (it.arguments[2] as LongArray)[0] = ++nextStatement
+            SQL_OK
+        }
+        whenever(step(any<Long>())) doReturn SQL_DONE
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            connection.beginChangeCapture()
+            connection.forceRollback()
+
+            connection.executeTrusted("ROLLBACK")
+            connection.executeTrusted("ROLLBACK TO safe_name")
+            connection.executeTrusted("RELEASE safe_name")
+
+            assertFailsWith<IllegalStateException> {
+                connection.executeTrusted("SAVEPOINT safe_name")
+            }
+        }
+
+        verify(this@run).prepareV2(eq(DB), eq("ROLLBACK"), any())
+        verify(this@run).prepareV2(eq(DB), eq("ROLLBACK TO safe_name"), any())
+        verify(this@run).prepareV2(eq(DB), eq("RELEASE safe_name"), any())
+        verify(this@run, never()).prepareV2(eq(DB), eq("SAVEPOINT safe_name"), any())
+    }
+
+    @Test
+    fun `forced rollback cannot race a suspended statement-authorizer scope`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        val session = SessionHandle(7L)
+        val captureEntered = CountDownLatch(1)
+        val releaseCapture = CountDownLatch(1)
+        val rollbackFinished = CountDownLatch(1)
+        val failure = AtomicReference<Throwable>()
+        whenever(createSession(DatabaseHandle(DB))) doReturn session
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+        whenever(sessionChangeset(session)) doAnswer {
+            captureEntered.countDown()
+            check(releaseCapture.await(5, TimeUnit.SECONDS))
+            byteArrayOf(1)
+        }
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            connection.beginChangeCapture()
+            val captureThread = Thread {
+                runCatching(connection::captureChangeset).exceptionOrNull()?.let(failure::set)
+            }
+            val rollbackThread = Thread {
+                runCatching(connection::forceRollback).exceptionOrNull()?.let(failure::set)
+                rollbackFinished.countDown()
+            }
+            captureThread.start()
+            assertTrue(captureEntered.await(1, TimeUnit.SECONDS))
+            rollbackThread.start()
+            assertFalse(rollbackFinished.await(50, TimeUnit.MILLISECONDS))
+
+            releaseCapture.countDown()
+            captureThread.join(1_000L)
+            rollbackThread.join(1_000L)
+
+            assertFalse(captureThread.isAlive)
+            assertFalse(rollbackThread.isAlive)
+            assertTrue(failure.get() == null)
+        }
+    }
+
+    @Test
+    fun `change capture validates schema and enables rowid before attaching tables`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        val session = SessionHandle(7L)
+        whenever(createSession(DatabaseHandle(DB))) doReturn session
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            connection.beginChangeCapture()
+        }
+
+        inOrder(this@run) {
+            verify(this@run).clusterStatementAuthorizer(DatabaseHandle(DB), false)
+            verify(this@run).validateClusterReplicationSchema(DatabaseHandle(DB))
+            verify(this@run).createSession(DatabaseHandle(DB))
+            verify(this@run).enableSessionRowId(session)
+            verify(this@run).attachSession(session)
+            verify(this@run).clusterStatementAuthorizer(DatabaseHandle(DB), true)
+        }
+    }
+
+    @Test
+    fun `change capture fails closed for unsupported replication schema`(): Unit = sqlite.run {
+        val replicator = mock<SQLTransactionReplicator> {
+            on { requiresStatementAuthorizer } doReturn true
+        }
+        whenever(validateClusterReplicationSchema(DatabaseHandle(DB))) doReturn SQL_CONSTRAINT
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration.copy(transactionReplicator = replicator),
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            val failure = assertFailsWith<IllegalStateException> { connection.beginChangeCapture() }
+            assertTrue(failure.message.orEmpty().contains("primary-key column"))
+        }
+
+        verify(this@run, never()).createSession(any<DatabaseHandle>(), any())
+        verify(this@run, times(2)).clusterStatementAuthorizer(DatabaseHandle(DB), true)
+    }
+
+    @Test
+    fun `change capture deletes session when rowid configuration fails`(): Unit = sqlite.run {
+        val session = SessionHandle(7L)
+        whenever(createSession(DatabaseHandle(DB))) doReturn session
+        whenever(getAutocommit(DatabaseHandle(DB))) doReturn 0
+        doThrow(IllegalStateException("rowid failed")).whenever(this).enableSessionRowId(session)
+
+        SQLConnection(
+            "file::memory:",
+            this,
+            databaseConfiguration,
+            0,
+            CommonThreadLocalRandom,
+            null
+        ).use { connection ->
+            assertFailsWith<IllegalStateException> { connection.beginChangeCapture() }
+        }
+
+        verify(this@run).deleteSession(session)
+        verify(this@run, never()).attachSession(session)
     }
 
     @Test

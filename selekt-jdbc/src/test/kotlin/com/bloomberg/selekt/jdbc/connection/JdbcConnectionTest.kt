@@ -16,9 +16,9 @@
 
 package com.bloomberg.selekt.jdbc.connection
 
-import com.bloomberg.selekt.ISQLRawStatement
 import com.bloomberg.selekt.SQLDatabase
 import com.bloomberg.selekt.SQLDatabaseSession
+import com.bloomberg.selekt.SQLStatementInformation
 import com.bloomberg.selekt.SQLitePragma
 import com.bloomberg.selekt.jdbc.statement.JdbcPreparedStatement
 import com.bloomberg.selekt.jdbc.statement.JdbcStatement
@@ -72,11 +72,9 @@ internal class JdbcConnectionTest {
     }
 
     private fun parameterCountingDatabase(): SQLDatabase = mock {
-        whenever(it.prepare(any())) doAnswer { invocation ->
+        whenever(it.inspectStatement(any())) doAnswer { invocation ->
             val parameterCount = invocation.getArgument<String>(0).count { character -> character == '?' }
-            mock<ISQLRawStatement> {
-                whenever(it.parameterCount) doReturn parameterCount
-            }
+            SQLStatementInformation(false, parameterCount, emptyArray(), emptyArray())
         }
     }
 
@@ -575,7 +573,7 @@ internal class JdbcConnectionTest {
         assertNotSame(first, second)
         assertTrue(first.isClosed)
         assertFalse(second.isClosed)
-        verify(mockDatabase).prepare(sql)
+        verify(mockDatabase).inspectStatement(sql)
     }
 
     @Test
@@ -597,7 +595,7 @@ internal class JdbcConnectionTest {
         val second = connection.prepareStatement(sql, intArrayOf())
         assertNotSame(first, second)
         assertTrue(first.isClosed)
-        verify(mockDatabase).prepare(sql)
+        verify(mockDatabase).inspectStatement(sql)
     }
 
     @Test
@@ -619,7 +617,7 @@ internal class JdbcConnectionTest {
         val second = connection.prepareStatement(sql, arrayOf<String>())
         assertNotSame(first, second)
         assertTrue(first.isClosed)
-        verify(mockDatabase).prepare(sql)
+        verify(mockDatabase).inspectStatement(sql)
     }
 
     @Test
@@ -1350,7 +1348,7 @@ internal class JdbcConnectionTest {
         assertNotSame(preparedStatement, cachedStatement)
         assertTrue(preparedStatement.isClosed)
         assertFalse(cachedStatement.isClosed)
-        verify(mockDatabase).prepare(sql)
+        verify(mockDatabase).inspectStatement(sql)
     }
 
     @Test
@@ -1462,7 +1460,7 @@ internal class JdbcConnectionTest {
         reusedStatement.close()
         val reusedAgain = connection.prepareStatement(sql) as JdbcPreparedStatement
         assertNotSame(reusedStatement, reusedAgain)
-        verify(mockDatabase).prepare(sql)
+        verify(mockDatabase).inspectStatement(sql)
     }
 
     @Test
@@ -1506,7 +1504,7 @@ internal class JdbcConnectionTest {
         extraStatement.close()
         val reused = connection.prepareStatement("SELECT 99") as JdbcPreparedStatement
         assertNotSame(extraStatement, reused)
-        verify(mockDatabase).prepare("SELECT 99")
+        verify(mockDatabase).inspectStatement("SELECT 99")
     }
 
     @Test
@@ -1519,7 +1517,7 @@ internal class JdbcConnectionTest {
         extraStatement.close()
         val evictedStatement = connection.prepareStatement("SELECT 0") as JdbcPreparedStatement
         assertNotSame(statements[0], evictedStatement)
-        verify(mockDatabase, times(2)).prepare("SELECT 0")
+        verify(mockDatabase, times(2)).inspectStatement("SELECT 0")
     }
 
     @Test

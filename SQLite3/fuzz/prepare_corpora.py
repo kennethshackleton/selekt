@@ -158,6 +158,14 @@ def prepare_vec1_campaigns(output: pathlib.Path) -> None:
     )
 
 
+def prepare_changeset(output: pathlib.Path) -> None:
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "raw-empty").write_bytes(b"")
+    (output / "raw-malformed").write_bytes(b"\x00\x54\x7f\x01\x02")
+    (output / "generated-insert").write_bytes(b"\x01cluster changeset seed")
+    (output / "generated-mutated").write_bytes(b"\x03wrongly typed value")
+
+
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit("usage: prepare_corpora.py SOURCE_DIR OUTPUT_DIR")
@@ -169,6 +177,7 @@ def main() -> None:
     prepare_shadow(output / "shadow")
     prepare_database(output / "database")
     prepare_vec1_campaigns(output)
+    prepare_changeset(output / "changeset")
 
 
 if __name__ == "__main__":

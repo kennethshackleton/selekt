@@ -241,6 +241,19 @@ internal class SQLConnectionFactoryTest {
         }
     }
 
+    @Test
+    fun replicatedConnectionsUseSQLiteSerializedMode() {
+        val sqlite = mockSqliteForFactory()
+        val configuration = databaseConfiguration.copy(transactionReplicator = mock())
+        val factory = SQLConnectionFactory("file::memory:", sqlite, configuration, CommonThreadLocalRandom, null)
+
+        factory.makePrimaryObject().use { }
+        factory.makeObject().use { }
+
+        verify(sqlite).openV2(eq("file::memory:"), eq(SQL_OPEN_READWRITE or SQL_OPEN_CREATE or SQL_OPEN_FULL_MUTEX), any())
+        verify(sqlite).openV2(eq("file::memory:"), eq(SQL_OPEN_READONLY or SQL_OPEN_FULL_MUTEX), any())
+    }
+
     private fun mockSqliteForFactory(): SQLite = mock<SQLite>().apply {
         whenever(newDatabaseHandle(any<Long>())) doAnswer { DatabaseHandle(it.getArgument(0)) }
         whenever(openV2(any<String>(), any<Int>(), any<LongArray>())).doAnswer {

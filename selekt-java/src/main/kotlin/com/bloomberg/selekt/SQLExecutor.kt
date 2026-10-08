@@ -16,6 +16,8 @@
 
 package com.bloomberg.selekt
 
+import com.bloomberg.selekt.annotations.TrustedSql
+
 private val EMPTY_ARRAY = emptyArray<Any?>()
 
 /**
@@ -34,9 +36,18 @@ internal interface SQLExecutor : BatchSQLExecutor {
 
     fun checkpoint(name: String? = null, mode: SQLCheckpointMode = SQLCheckpointMode.PASSIVE)
 
+    fun beginChangeCapture()
+
+    fun captureChangeset(): ByteArray
+
+    fun endChangeCapture()
+
     fun databaseConfig(op: Int, value: Int)
 
     fun execute(sql: String, bindArgs: Array<out Any?> = EMPTY_ARRAY): Int
+
+    /** Executes Selekt-owned SQL with the clustered statement policy temporarily suspended. */
+    fun executeTrusted(@TrustedSql sql: String): Int
 
     fun executeForBlob(
         name: String,
@@ -99,6 +110,12 @@ internal interface SQLExecutor : BatchSQLExecutor {
     ): Int
 
     fun executeWithRetry(sql: String): Int
+
+    /** Retry-capable counterpart of [executeTrusted]. */
+    fun executeTrustedWithRetry(@TrustedSql sql: String): Int
+
+    /** Interrupts any running statement and forcibly rolls back the active replicated transaction. */
+    fun forceRollback()
 
     fun prepare(sql: String): SQLStatementInformation
 

@@ -158,7 +158,7 @@ internal class SQLConnectionFactory(
             path,
             sqlite,
             configuration,
-            flags,
+            flags or serializedConnectionFlag(),
             random,
             key,
             ::progressHandlerSetting
@@ -171,6 +171,9 @@ internal class SQLConnectionFactory(
             )
         }
     }
+
+    private fun serializedConnectionFlag() =
+        if (configuration.transactionReplicator == null) { 0 } else { SQL_OPEN_FULL_MUTEX }
 
     private companion object {
         val keyReleasedUpdater: AtomicIntegerFieldUpdater<SQLConnectionFactory> = AtomicIntegerFieldUpdater.newUpdater(

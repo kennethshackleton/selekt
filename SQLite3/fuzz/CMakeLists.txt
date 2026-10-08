@@ -59,6 +59,7 @@ selekt_add_fuzzer(selekt_fuzz_vec1_metadata fuzz_vec1_metadata.cpp)
 selekt_add_fuzzer(selekt_fuzz_vec1_training fuzz_vec1_training.cpp)
 selekt_add_fuzzer(selekt_fuzz_vec1_distance fuzz_vec1_distance.cpp)
 selekt_add_fuzzer(selekt_fuzz_database fuzz_database.cpp)
+selekt_add_fuzzer(selekt_fuzz_cluster_changeset fuzz_cluster_changeset.cpp)
 
 add_custom_target(selekt_fuzzers DEPENDS
   selekt_fuzz_sql
@@ -69,4 +70,5 @@ add_custom_target(selekt_fuzzers DEPENDS
   selekt_fuzz_vec1_training
   selekt_fuzz_vec1_distance
   selekt_fuzz_database
+  selekt_fuzz_cluster_changeset
 )

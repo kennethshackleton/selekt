@@ -31,6 +31,7 @@ targets=(
   "selekt_fuzz_vec1_training:training"
   "selekt_fuzz_vec1_distance:distance"
   "selekt_fuzz_database:database"
+  "selekt_fuzz_cluster_changeset:changeset"
 )
 
 if [[ $engine == libfuzzer ]]; then

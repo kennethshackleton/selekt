@@ -34,7 +34,8 @@ internal fun SQLBlob.outputStream(offset: Int): OutputStream = BlobOutputStream(
 internal class SQLBlob(
     private val blob: BlobHandle,
     private val sqlite: SQLite,
-    val readOnly: Boolean
+    val readOnly: Boolean,
+    private val beforeWrite: () -> Unit = {}
 ) : Closeable {
     init {
         check(blob.pointer != NULL)
@@ -69,6 +70,7 @@ internal class SQLBlob(
         sourceOffset: Int,
         length: Int
     ) {
+        beforeWrite()
         sqlite.blobWrite(blob, offset, source, sourceOffset, length)
     }
 }

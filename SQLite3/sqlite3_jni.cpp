@@ -1600,12 +1600,495 @@ extern "C" JNIEXPORT int selekt_database_config(sqlite3* db, int op, int value) 
     return sqlite3_db_config(db, op, value, nullptr);
 }
 
+namespace {
+constexpr char CLUSTER_RESERVED_PREFIX[] = "_selekt_cluster_";
+constexpr char SQLITE_INTERNAL_PREFIX[] = "sqlite_";
+thread_local bool clusterForcedRollback = false;
+
+bool isClusterReservedTable(const char* table) noexcept {
+    return table != nullptr &&
+        sqlite3_strnicmp(table, CLUSTER_RESERVED_PREFIX, sizeof(CLUSTER_RESERVED_PREFIX) - 1) == 0;
+}
+
+bool isSQLiteInternalTable(const char* table) noexcept {
+    return table != nullptr &&
+        sqlite3_strnicmp(table, SQLITE_INTERNAL_PREFIX, sizeof(SQLITE_INTERNAL_PREFIX) - 1) == 0;
+}
+
+int authorizeClusterStatement(
+    sqlite3* db,
+    bool requireTransactionForWrites,
+    int action,
+    const char* argument1,
+    const char* argument2,
+    const char*,
+    const char*
+) noexcept {
+    switch (action) {
+        case SQLITE_CREATE_INDEX:
+        case SQLITE_CREATE_TABLE:
+        case SQLITE_CREATE_TEMP_INDEX:
+        case SQLITE_CREATE_TEMP_TABLE:
+        case SQLITE_CREATE_TEMP_TRIGGER:
+        case SQLITE_CREATE_TEMP_VIEW:
+        case SQLITE_CREATE_TRIGGER:
+        case SQLITE_CREATE_VIEW:
+        case SQLITE_DROP_INDEX:
+        case SQLITE_DROP_TABLE:
+        case SQLITE_DROP_TEMP_INDEX:
+        case SQLITE_DROP_TEMP_TABLE:
+        case SQLITE_DROP_TEMP_TRIGGER:
+        case SQLITE_DROP_TEMP_VIEW:
+        case SQLITE_DROP_TRIGGER:
+        case SQLITE_DROP_VIEW:
+        case SQLITE_ATTACH:
+        case SQLITE_DETACH:
+        case SQLITE_ALTER_TABLE:
+        case SQLITE_REINDEX:
+        case SQLITE_ANALYZE:
+        case SQLITE_CREATE_VTABLE:
+        case SQLITE_DROP_VTABLE:
+        case SQLITE_SAVEPOINT:
+            return SQLITE_DENY;
+        case SQLITE_TRANSACTION:
+            return clusterForcedRollback && argument1 != nullptr &&
+                sqlite3_stricmp(argument1, "ROLLBACK") == 0
+                ? SQLITE_OK
+                : SQLITE_DENY;
+        case SQLITE_PRAGMA:
+            // The SQLite Session extension compiles this read-only pragma lazily from its
+            // pre-update hook to identify primary-key columns for captured application tables.
+            return argument1 != nullptr && argument2 != nullptr &&
+                sqlite3_stricmp(argument1, "table_xinfo") == 0 &&
+                !isClusterReservedTable(argument2)
+                ? SQLITE_OK
+                : SQLITE_DENY;
+        case SQLITE_INSERT:
+        case SQLITE_UPDATE:
+        case SQLITE_DELETE:
+            if (requireTransactionForWrites && sqlite3_get_autocommit(db) != 0) {
+                return SQLITE_DENY;
+            }
+            [[fallthrough]];
+        case SQLITE_READ:
+            return isClusterReservedTable(argument1) ? SQLITE_DENY : SQLITE_OK;
+        default:
+            return SQLITE_OK;
+    }
+}
+
+int clusterStatementAuthorization(
+    void* context,
+    int action,
+    const char* argument1,
+    const char* argument2,
+    const char* database,
+    const char* trigger
+) noexcept {
+    return authorizeClusterStatement(
+        static_cast<sqlite3*>(context), true, action, argument1, argument2, database, trigger
+    );
+}
+
+int clusterStatementClassificationAuthorization(
+    void* context,
+    int action,
+    const char* argument1,
+    const char* argument2,
+    const char* database,
+    const char* trigger
+) noexcept {
+    return authorizeClusterStatement(
+        static_cast<sqlite3*>(context), false, action, argument1, argument2, database, trigger
+    );
+}
+
+int abortChangesetConflict(void*, int, sqlite3_changeset_iter*) noexcept {
+    return SQLITE_CHANGESET_ABORT;
+}
+
+int allowApplicationTable(void*, const char* table) noexcept {
+    return table != nullptr && !isClusterReservedTable(table) && !isSQLiteInternalTable(table);
+}
+
+int applicationTableExists(sqlite3* db, const char* table, bool* exists) {
+    sqlite3_stmt* statement = nullptr;
+    int result = sqlite3_prepare_v2(
+        db,
+        "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name COLLATE NOCASE=?1",
+        -1,
+        &statement,
+        nullptr
+    );
+    if (result == SQLITE_OK) {
+        result = sqlite3_bind_text(statement, 1, table, -1, SQLITE_STATIC);
+    }
+    if (result == SQLITE_OK) {
+        result = sqlite3_step(statement);
+        if (result == SQLITE_ROW || result == SQLITE_DONE) {
+            *exists = result == SQLITE_ROW;
+            result = SQLITE_OK;
+        }
+    }
+    int const finalizeResult = sqlite3_finalize(statement);
+    return result == SQLITE_OK ? finalizeResult : result;
+}
+
+int validateChangesetTableSchema(
+    sqlite3* db,
+    const char* table,
+    int changesetColumns,
+    const unsigned char* changesetPrimaryKey
+) {
+    sqlite3_stmt* statement = nullptr;
+    char* sql = sqlite3_mprintf("PRAGMA main.table_xinfo(%Q)", table);
+    if (sql == nullptr) {
+        return SQLITE_NOMEM;
+    }
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, nullptr);
+    sqlite3_free(sql);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+
+    std::vector<unsigned char> targetPrimaryKey;
+    bool hasExplicitPrimaryKey = false;
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        if (sqlite3_column_int(statement, 6) == 0) {
+            bool const isPrimaryKey = sqlite3_column_int(statement, 5) > 0;
+            try {
+                targetPrimaryKey.push_back(isPrimaryKey ? 1 : 0);
+            } catch (std::bad_alloc const&) {
+                result = SQLITE_NOMEM;
+                break;
+            }
+            hasExplicitPrimaryKey = hasExplicitPrimaryKey || isPrimaryKey;
+        }
+    }
+    if (result == SQLITE_DONE) {
+        result = SQLITE_OK;
+    }
+    int const finalizeResult = sqlite3_finalize(statement);
+    if (result == SQLITE_OK) {
+        result = finalizeResult;
+    }
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    if (targetPrimaryKey.empty()) {
+        return SQLITE_AUTH;
+    }
+    if (!hasExplicitPrimaryKey) {
+        try {
+            targetPrimaryKey.insert(targetPrimaryKey.begin(), 1);
+        } catch (std::bad_alloc const&) {
+            return SQLITE_NOMEM;
+        }
+    }
+    if (targetPrimaryKey.size() < static_cast<std::size_t>(changesetColumns)) {
+        return SQLITE_SCHEMA;
+    }
+
+    int minimumColumns = 0;
+    for (std::size_t i = 0; i < targetPrimaryKey.size(); ++i) {
+        if (targetPrimaryKey[i] != 0) {
+            minimumColumns = static_cast<int>(i) + 1;
+        }
+    }
+    if (changesetColumns < minimumColumns ||
+        !std::equal(
+            targetPrimaryKey.begin(),
+            targetPrimaryKey.begin() + changesetColumns,
+            changesetPrimaryKey
+        )) {
+        return SQLITE_SCHEMA;
+    }
+    return SQLITE_OK;
+}
+
+int validateChangesetTables(sqlite3* db, int size, const void* changeset) {
+    sqlite3_changeset_iter* iterator = nullptr;
+    int result = sqlite3changeset_start(&iterator, size, const_cast<void*>(changeset));
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    char* previousTable = nullptr;
+    while ((result = sqlite3changeset_next(iterator)) == SQLITE_ROW) {
+        const char* table = nullptr;
+        int columns = 0;
+        int operation = 0;
+        int indirect = 0;
+        result = sqlite3changeset_op(iterator, &table, &columns, &operation, &indirect);
+        if (result != SQLITE_OK) {
+            break;
+        }
+        if (table == nullptr || columns <= 0) {
+            result = SQLITE_CORRUPT;
+            break;
+        }
+        if (previousTable != nullptr && sqlite3_stricmp(previousTable, table) == 0) {
+            continue;
+        }
+        sqlite3_free(previousTable);
+        previousTable = sqlite3_mprintf("%s", table);
+        if (previousTable == nullptr) {
+            result = SQLITE_NOMEM;
+            break;
+        }
+        if (isClusterReservedTable(table) || isSQLiteInternalTable(table)) {
+            result = SQLITE_AUTH;
+            break;
+        }
+        unsigned char* changesetPrimaryKey = nullptr;
+        int primaryKeyColumns = 0;
+        result = sqlite3changeset_pk(iterator, &changesetPrimaryKey, &primaryKeyColumns);
+        if (result != SQLITE_OK) {
+            break;
+        }
+        if (changesetPrimaryKey == nullptr || primaryKeyColumns != columns) {
+            result = SQLITE_CORRUPT;
+            break;
+        }
+        bool exists = false;
+        result = applicationTableExists(db, table, &exists);
+        if (result == SQLITE_OK && !exists) {
+            result = SQLITE_AUTH;
+        }
+        if (result == SQLITE_OK) {
+            result = validateChangesetTableSchema(db, table, columns, changesetPrimaryKey);
+        }
+        if (result != SQLITE_OK) {
+            break;
+        }
+    }
+    if (result == SQLITE_DONE) {
+        result = SQLITE_OK;
+    }
+    sqlite3_free(previousTable);
+    int const finalizeResult = sqlite3changeset_finalize(iterator);
+    return result == SQLITE_OK ? finalizeResult : result;
+}
+
+bool hasPrefixIgnoreCase(const char* value, const char* prefix) noexcept {
+    return value != nullptr && sqlite3_strnicmp(value, prefix, static_cast<int>(std::strlen(prefix))) == 0;
+}
+
+int prepareTablePragma(sqlite3* db, const char* pragma, const char* table, sqlite3_stmt** statement) {
+    char* sql = sqlite3_mprintf("PRAGMA main.%s(%Q)", pragma, table);
+    if (sql == nullptr) {
+        return SQLITE_NOMEM;
+    }
+    int const result = sqlite3_prepare_v2(db, sql, -1, statement, nullptr);
+    sqlite3_free(sql);
+    return result;
+}
+
+int nullableIntegerPrimaryKeyIsRowIdAlias(sqlite3* db, const char* table, bool* isAlias) {
+    sqlite3_stmt* statement = nullptr;
+    int result = prepareTablePragma(db, "index_list", table, &statement);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    *isAlias = true;
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        const char* origin = reinterpret_cast<const char*>(sqlite3_column_text(statement, 3));
+        if (origin != nullptr && sqlite3_stricmp(origin, "pk") == 0) {
+            *isAlias = false;
+            break;
+        }
+    }
+    if (result == SQLITE_DONE || result == SQLITE_ROW) {
+        result = SQLITE_OK;
+    }
+    int const finalizeResult = sqlite3_finalize(statement);
+    return result == SQLITE_OK ? finalizeResult : result;
+}
+
+int validateClusterTable(sqlite3* db, const char* table, bool withoutRowId) {
+    sqlite3_stmt* statement = nullptr;
+    int result = prepareTablePragma(db, "table_xinfo", table, &statement);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    int primaryKeyColumns = 0;
+    int nullablePrimaryKeyColumns = 0;
+    bool nullablePrimaryKeyIsInteger = false;
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        if (sqlite3_column_int(statement, 5) > 0) {
+            ++primaryKeyColumns;
+            if (sqlite3_column_int(statement, 3) == 0) {
+                ++nullablePrimaryKeyColumns;
+                const char* type = reinterpret_cast<const char*>(sqlite3_column_text(statement, 2));
+                nullablePrimaryKeyIsInteger = type != nullptr && sqlite3_stricmp(type, "INTEGER") == 0;
+            }
+        }
+    }
+    if (result == SQLITE_DONE) {
+        result = SQLITE_OK;
+    }
+    int const finalizeResult = sqlite3_finalize(statement);
+    if (result == SQLITE_OK) {
+        result = finalizeResult;
+    }
+    if (result != SQLITE_OK || nullablePrimaryKeyColumns == 0) {
+        return result;
+    }
+    if (withoutRowId || primaryKeyColumns != 1 || nullablePrimaryKeyColumns != 1 ||
+        !nullablePrimaryKeyIsInteger) {
+        return SQLITE_CONSTRAINT;
+    }
+    bool isAlias = false;
+    result = nullableIntegerPrimaryKeyIsRowIdAlias(db, table, &isAlias);
+    return result == SQLITE_OK && !isAlias ? SQLITE_CONSTRAINT : result;
+}
+}
+
 extern "C" JNIEXPORT int selekt_session_enable_rowid(sqlite3_session* session) {
     if (session == nullptr) {
         return SQLITE_MISUSE;
     }
     int enabled = 1;
     return sqlite3session_object_config(session, SQLITE_SESSION_OBJCONFIG_ROWID, &enabled);
+}
+
+namespace {
+int validateNoForbiddenClusterSchemaObjects(sqlite3* db) {
+    sqlite3_stmt* statement = nullptr;
+    int result = sqlite3_prepare_v2(
+        db,
+        "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' "
+        "UNION ALL SELECT 1 FROM temp.sqlite_schema LIMIT 1",
+        -1,
+        &statement,
+        nullptr
+    );
+    if (result == SQLITE_OK) {
+        result = sqlite3_step(statement);
+        if (result == SQLITE_ROW) {
+            result = SQLITE_CONSTRAINT;
+        } else if (result == SQLITE_DONE) {
+            result = SQLITE_OK;
+        }
+    }
+    int const finalizeResult = sqlite3_finalize(statement);
+    return result == SQLITE_OK ? finalizeResult : result;
+}
+}
+
+extern "C" JNIEXPORT int selekt_validate_cluster_replication_schema(sqlite3* db) {
+    if (db == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    int result = validateNoForbiddenClusterSchemaObjects(db);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    sqlite3_stmt* statement = nullptr;
+    result = sqlite3_prepare_v2(db, "PRAGMA main.table_list", -1, &statement, nullptr);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+        const char* schema = reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
+        const char* table = reinterpret_cast<const char*>(sqlite3_column_text(statement, 1));
+        const char* type = reinterpret_cast<const char*>(sqlite3_column_text(statement, 2));
+        if (schema == nullptr || sqlite3_stricmp(schema, "main") != 0 || table == nullptr ||
+            hasPrefixIgnoreCase(table, "sqlite_") || hasPrefixIgnoreCase(table, CLUSTER_RESERVED_PREFIX) ||
+            (type != nullptr && sqlite3_stricmp(type, "view") == 0)) {
+            continue;
+        }
+        if (type == nullptr || sqlite3_stricmp(type, "table") != 0) {
+            result = SQLITE_CONSTRAINT;
+            break;
+        }
+        result = validateClusterTable(db, table, sqlite3_column_int(statement, 4) != 0);
+        if (result != SQLITE_OK) {
+            break;
+        }
+    }
+    if (result == SQLITE_DONE) {
+        result = SQLITE_OK;
+    }
+    int const finalizeResult = sqlite3_finalize(statement);
+    return result == SQLITE_OK ? finalizeResult : result;
+}
+
+extern "C" JNIEXPORT int selekt_cluster_statement_authorizer(sqlite3* db, int enabled) {
+    if (db == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    return enabled != 0
+        ? sqlite3_set_authorizer(db, clusterStatementAuthorization, db)
+        : sqlite3_set_authorizer(db, nullptr, nullptr);
+}
+
+extern "C" JNIEXPORT int selekt_cluster_statement_classification_authorizer(sqlite3* db, int enabled) {
+    if (db == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    return sqlite3_set_authorizer(
+        db,
+        enabled != 0 ? clusterStatementClassificationAuthorization : clusterStatementAuthorization,
+        db
+    );
+}
+
+extern "C" JNIEXPORT int selekt_force_cluster_transaction_rollback(sqlite3* db) {
+    if (db == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    // sqlite3_interrupt() is safe from another thread. The FULLMUTEX connection then serializes the rollback with
+    // any statement that is still unwinding from that interrupt.
+    sqlite3_interrupt(db);
+    sqlite3_mutex* mutex = sqlite3_db_mutex(db);
+    if (mutex == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    sqlite3_mutex_enter(mutex);
+    int result = SQLITE_OK;
+    if (sqlite3_get_autocommit(db) == 0) {
+        bool const previous = clusterForcedRollback;
+        clusterForcedRollback = true;
+        result = sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        clusterForcedRollback = previous;
+    }
+    sqlite3_mutex_leave(mutex);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_clusterStatementAuthorizer(
+    JNIEnv*,
+    jobject,
+    jlong jdb,
+    jboolean enabled
+) {
+    return selekt_cluster_statement_authorizer(
+        reinterpret_cast<sqlite3*>(jdb),
+        enabled == JNI_TRUE ? 1 : 0
+    );
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_clusterStatementClassificationAuthorizer(
+    JNIEnv*,
+    jobject,
+    jlong jdb,
+    jboolean enabled
+) {
+    return selekt_cluster_statement_classification_authorizer(
+        reinterpret_cast<sqlite3*>(jdb),
+        enabled == JNI_TRUE ? 1 : 0
+    );
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_forceClusterTransactionRollback(
+    JNIEnv*,
+    jobject,
+    jlong jdb
+) {
+    return selekt_force_cluster_transaction_rollback(reinterpret_cast<sqlite3*>(jdb));
 }
 
 namespace {
@@ -1627,7 +2110,6 @@ int validateChangesetValues(sqlite3_changeset_iter* iterator, int operation, int
     }
     return SQLITE_OK;
 }
-
 /** Owns a copy of the table name and primary-key flags of the most recent changeset block. */
 struct ChangesetTableShape {
     char* table = nullptr;
@@ -1733,6 +2215,190 @@ extern "C" JNIEXPORT int selekt_changeset_validate(int size, void* changeset) {
     return result == SQLITE_OK ? finalizeResult : result;
 }
 
+namespace {
+struct SchemaAuthorization {
+    int ddlAction = 0;
+    bool validatingView = false;
+    char* viewName = nullptr;
+};
+
+bool isSchemaDdlAction(int action) noexcept {
+    switch (action) {
+        case SQLITE_CREATE_INDEX:
+        case SQLITE_CREATE_TABLE:
+        case SQLITE_CREATE_VIEW:
+        case SQLITE_DROP_INDEX:
+        case SQLITE_DROP_TABLE:
+        case SQLITE_DROP_VIEW:
+        case SQLITE_ALTER_TABLE:
+        case SQLITE_REINDEX:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/*
+ * Permits one DDL statement on application tables, indexes and views, together with the internal reads, writes,
+ * nested SELECTs and helper functions SQLite performs on its own schema tables while compiling it. Reserved cluster
+ * tables, triggers, temporary objects, virtual tables, pragmas, attachments, transaction control, ANALYZE, and
+ * CREATE TABLE ... AS SELECT (whose rows each replica would compute independently) are denied.
+ */
+int clusterSchemaAuthorization(
+    void* data,
+    int action,
+    const char* argument1,
+    const char* argument2,
+    const char* database,
+    const char*
+) noexcept {
+    auto* state = static_cast<SchemaAuthorization*>(data);
+    if (isClusterReservedTable(argument1) || isClusterReservedTable(argument2)) {
+        return SQLITE_DENY;
+    }
+    // ALTER TABLE reports its database in the first argument; for DROP COLUMN the database slot holds the column.
+    char const* const schema = action == SQLITE_ALTER_TABLE ? argument1 : database;
+    if (schema != nullptr && sqlite3_stricmp(schema, "main") != 0 && sqlite3_stricmp(schema, "temp") != 0) {
+        return SQLITE_DENY;
+    }
+    if (isSchemaDdlAction(action)) {
+        if (state->ddlAction == 0) {
+            state->ddlAction = action;
+            if (action == SQLITE_CREATE_VIEW && argument1 != nullptr) {
+                state->viewName = sqlite3_mprintf("%s", argument1);
+                if (state->viewName == nullptr) {
+                    return SQLITE_DENY;
+                }
+            }
+        }
+        return SQLITE_OK;
+    }
+    switch (action) {
+        case SQLITE_READ:
+            // A view must not expose SQLite's own tables, which describe the reserved cluster tables.
+            return state->validatingView && isSQLiteInternalTable(argument1) ? SQLITE_DENY : SQLITE_OK;
+        case SQLITE_INSERT:
+        case SQLITE_UPDATE:
+        case SQLITE_DELETE:
+        case SQLITE_FUNCTION:
+        case SQLITE_RECURSIVE:
+            return SQLITE_OK;
+        case SQLITE_SELECT:
+            return state->ddlAction == SQLITE_CREATE_TABLE ? SQLITE_DENY : SQLITE_OK;
+        default:
+            return SQLITE_DENY;
+    }
+}
+
+int denyEveryAction(void*, int, const char*, const char*, const char*, const char*) noexcept {
+    return SQLITE_DENY;
+}
+
+bool hasAnotherStatement(sqlite3* db, const char* tail) {
+    sqlite3_set_authorizer(db, denyEveryAction, nullptr);
+    sqlite3_stmt* statement = nullptr;
+    int const result = sqlite3_prepare_v2(db, tail, -1, &statement, nullptr);
+    sqlite3_finalize(statement);
+    return result != SQLITE_OK || statement != nullptr;
+}
+
+int stepToCompletion(sqlite3_stmt* statement) {
+    int result = SQLITE_ROW;
+    while (result == SQLITE_ROW) {
+        result = sqlite3_step(statement);
+    }
+    return result == SQLITE_DONE ? SQLITE_OK : result;
+}
+
+int runSchemaStatement(sqlite3* db, const char* sql, SchemaAuthorization* state) {
+    sqlite3_set_authorizer(db, clusterSchemaAuthorization, state);
+    sqlite3_stmt* statement = nullptr;
+    const char* tail = nullptr;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, &tail);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    if (statement == nullptr || hasAnotherStatement(db, tail)) {
+        sqlite3_finalize(statement);
+        return SQLITE_MISUSE;
+    }
+    sqlite3_set_authorizer(db, clusterSchemaAuthorization, state);
+    if (state->ddlAction == 0 || sqlite3_stmt_readonly(statement)) {
+        sqlite3_finalize(statement);
+        return SQLITE_AUTH;
+    }
+    result = stepToCompletion(statement);
+    sqlite3_finalize(statement);
+    return result;
+}
+
+int validateCreatedView(sqlite3* db, SchemaAuthorization* state) {
+    char* const query = sqlite3_mprintf("SELECT * FROM main.\"%w\"", state->viewName);
+    if (query == nullptr) {
+        return SQLITE_NOMEM;
+    }
+    state->validatingView = true;
+    sqlite3_stmt* statement = nullptr;
+    int const result = sqlite3_prepare_v2(db, query, -1, &statement, nullptr);
+    sqlite3_finalize(statement);
+    sqlite3_free(query);
+    return result;
+}
+}
+
+/**
+ * Executes exactly one replicated schema command under the cluster schema authorizer. Returns `SQLITE_AUTH` for a
+ * statement outside the permitted DDL, and `SQLITE_MISUSE` when the text is empty or contains further statements.
+ * The command runs in its own savepoint, so a rejected command, including a view refused after creation, leaves no
+ * trace.
+ */
+extern "C" JNIEXPORT int selekt_cluster_schema_exec(sqlite3* db, const char* sql) {
+    if (db == nullptr || sql == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    int result = sqlite3_exec(db, "SAVEPOINT selekt_cluster_schema", nullptr, nullptr, nullptr);
+    if (result != SQLITE_OK) {
+        return result;
+    }
+    SchemaAuthorization state;
+    result = runSchemaStatement(db, sql, &state);
+    if (result == SQLITE_OK && state.viewName != nullptr) {
+        result = validateCreatedView(db, &state);
+    }
+    sqlite3_set_authorizer(db, nullptr, nullptr);
+    sqlite3_free(state.viewName);
+    if (result != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK TO selekt_cluster_schema", nullptr, nullptr, nullptr);
+    }
+    int const released = sqlite3_exec(db, "RELEASE selekt_cluster_schema", nullptr, nullptr, nullptr);
+    return result == SQLITE_OK ? released : result;
+}
+
+extern "C" JNIEXPORT int selekt_changeset_apply_strict(
+    sqlite3* db,
+    int size,
+    const void* changeset
+) {
+    if (db == nullptr || size < 0 || (size > 0 && changeset == nullptr)) {
+        return SQLITE_MISUSE;
+    }
+    if (size == 0) {
+        return SQLITE_OK;
+    }
+    int const validationResult = validateChangesetTables(db, size, changeset);
+    if (validationResult != SQLITE_OK) {
+        return validationResult;
+    }
+    return sqlite3changeset_apply(
+        db,
+        size,
+        const_cast<void*>(changeset),
+        allowApplicationTable,
+        abortChangesetConflict,
+        nullptr
+    );
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_bloomberg_selekt_ExternalSQLite_sessionCreate(
     JNIEnv* env,
@@ -1832,6 +2498,23 @@ Java_com_bloomberg_selekt_ExternalSQLite_sessionDelete(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_clusterSchemaExec(
+    JNIEnv* env,
+    jobject,
+    jlong jdb,
+    jstring jsql
+) {
+    auto sql = env->GetStringUTFChars(jsql, nullptr);
+    if (sql == nullptr) {
+        throwOutOfMemoryError(env, "GetStringUTFChars");
+        return SQLITE_NOMEM;
+    }
+    auto const result = selekt_cluster_schema_exec(reinterpret_cast<sqlite3*>(jdb), sql);
+    env->ReleaseStringUTFChars(jsql, sql);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_com_bloomberg_selekt_ExternalSQLite_changesetValidate(
     JNIEnv* env,
     jobject,
@@ -1849,6 +2532,81 @@ Java_com_bloomberg_selekt_ExternalSQLite_changesetValidate(
     auto const result = selekt_changeset_validate(size, bytes);
     env->ReleaseByteArrayElements(jchangeset, bytes, JNI_ABORT);
     return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_changesetApplyStrict(
+    JNIEnv* env,
+    jobject,
+    jlong jdb,
+    jbyteArray jchangeset
+) {
+    auto const size = env->GetArrayLength(jchangeset);
+    if (size == 0) {
+        return SQLITE_OK;
+    }
+    auto bytes = env->GetByteArrayElements(jchangeset, nullptr);
+    if (bytes == nullptr) {
+        throwOutOfMemoryError(env, "GetByteArrayElements");
+        return SQLITE_NOMEM;
+    }
+    auto const result = selekt_changeset_apply_strict(reinterpret_cast<sqlite3*>(jdb), size, bytes);
+    env->ReleaseByteArrayElements(jchangeset, bytes, JNI_ABORT);
+    return result;
+}
+
+extern "C" JNIEXPORT int selekt_restore_database(sqlite3* destination, const char* sourcePath) {
+    if (destination == nullptr || sourcePath == nullptr) {
+        return SQLITE_MISUSE;
+    }
+    sqlite3* source = nullptr;
+    auto result = sqlite3_open_v2(sourcePath, &source, SQLITE_OPEN_READONLY, nullptr);
+    if (result != SQLITE_OK) {
+        if (source != nullptr) {
+            sqlite3_close_v2(source);
+        }
+        return result;
+    }
+
+    auto* backup = sqlite3_backup_init(destination, "main", source, "main");
+    if (backup == nullptr) {
+        result = sqlite3_errcode(destination);
+    } else {
+        result = sqlite3_backup_step(backup, -1);
+        auto const finishResult = sqlite3_backup_finish(backup);
+        if (result == SQLITE_DONE) {
+            result = finishResult;
+        }
+    }
+
+    auto const closeResult = sqlite3_close_v2(source);
+    return result == SQLITE_OK ? closeResult : result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_restoreDatabaseFrom(
+    JNIEnv* env,
+    jobject,
+    jlong jdb,
+    jstring jsourcePath
+) {
+    auto sourcePath = env->GetStringUTFChars(jsourcePath, nullptr);
+    if (sourcePath == nullptr) {
+        throwOutOfMemoryError(env, "GetStringUTFChars");
+        return SQLITE_NOMEM;
+    }
+    auto const result = selekt_restore_database(reinterpret_cast<sqlite3*>(jdb), sourcePath);
+    env->ReleaseStringUTFChars(jsourcePath, sourcePath);
+    return result;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_bloomberg_selekt_ExternalSQLite_validateClusterReplicationSchema(
+    JNIEnv*,
+    jobject,
+    jlong jdb
+) {
+    return selekt_validate_cluster_replication_schema(reinterpret_cast<sqlite3*>(jdb));
 }
 
 extern "C" JNIEXPORT jint JNICALL

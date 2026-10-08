@@ -47,6 +47,8 @@ internal class ExternalSQLiteTest {
         const val SQL_OPEN_READWRITE = SQL_OPEN_READONLY shl 1
         const val SQL_OPEN_CREATE = SQL_OPEN_READWRITE shl 1
         const val SQL_OPEN_READWRITE_OR_CREATE = SQL_OPEN_READWRITE or SQL_OPEN_CREATE
+        const val SQL_OPEN_FULL_MUTEX = 0x00010000
+        const val SQL_ABORT = 4
         const val SQL_CONSTRAINT = 19
         const val SQL_ROW = 100
         const val SQL_INTEGER = 1
@@ -231,6 +233,416 @@ internal class ExternalSQLiteTest {
         val changeset = captureChangeset("rowid-on.db", schema, mutation, rowId = true)
         assertTrue(changeset.isNotEmpty())
         assertEquals(SQL_OK, sqlite.changesetValidate(changeset))
+    }
+
+    @Test
+    fun `session changeset can be applied and rejects conflicts`() {
+        val sourceHolder = LongArray(1)
+        val replicaHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "source.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, sourceHolder)
+        )
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "replica.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, replicaHolder)
+        )
+        val source = sourceHolder[0]
+        val replica = replicaHolder[0]
+        var session = 0L
+        try {
+            val schema = "CREATE TABLE cache_entries(id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
+            assertEquals(SQL_OK, sqlite.exec(source, schema))
+            assertEquals(SQL_OK, sqlite.exec(replica, schema))
+
+            val sessionHolder = LongArray(1)
+            assertEquals(SQL_OK, sqlite.sessionCreate(source, "main", sessionHolder))
+            session = sessionHolder[0]
+            assertTrue(session != 0L)
+            assertEquals(SQL_OK, sqlite.sessionAttach(session, "cache_entries"))
+
+            assertEquals(SQL_OK, sqlite.exec(source, "BEGIN IMMEDIATE"))
+            assertEquals(SQL_OK, sqlite.exec(source, "INSERT INTO cache_entries VALUES(7, 'replicated')"))
+            assertEquals(SQL_OK, sqlite.exec(source, "COMMIT"))
+
+            val changesetHolder = arrayOfNulls<ByteArray>(1)
+            assertEquals(SQL_OK, sqlite.sessionChangeset(session, changesetHolder))
+            val changeset = assertNotNull(changesetHolder[0])
+            assertTrue(changeset.isNotEmpty())
+            assertEquals(SQL_OK, sqlite.changesetApplyStrict(replica, changeset))
+
+            val statementHolder = LongArray(1)
+            val query = "SELECT value FROM cache_entries WHERE id=7"
+            assertEquals(SQL_OK, sqlite.prepareV2(replica, query, query.length, statementHolder))
+            try {
+                assertEquals(SQL_ROW, sqlite.step(statementHolder[0]))
+                assertEquals("replicated", sqlite.columnText(statementHolder[0], 0))
+            } finally {
+                assertEquals(SQL_OK, sqlite.finalize(statementHolder[0]))
+            }
+
+            assertEquals(SQL_ABORT, sqlite.changesetApplyStrict(replica, changeset))
+        } finally {
+            if (session != 0L) {
+                sqlite.sessionDelete(session)
+            }
+            assertEquals(SQL_OK, sqlite.closeV2(replica))
+            assertEquals(SQL_OK, sqlite.closeV2(source))
+        }
+    }
+
+    @Test
+    fun `online restore remains visible through an existing connection`() {
+        val destinationPath = File(tempDir, "restore-destination.db").absolutePath
+        val sourcePath = File(tempDir, "restore-source.db").absolutePath
+        val destinationHolder = LongArray(1)
+        val observerHolder = LongArray(1)
+        val sourceHolder = LongArray(1)
+        assertEquals(SQL_OK, sqlite.openV2(destinationPath, SQL_OPEN_READWRITE_OR_CREATE, destinationHolder))
+        assertEquals(SQL_OK, sqlite.openV2(destinationPath, SQL_OPEN_READWRITE_OR_CREATE, observerHolder))
+        assertEquals(SQL_OK, sqlite.openV2(sourcePath, SQL_OPEN_READWRITE_OR_CREATE, sourceHolder))
+        val destination = destinationHolder[0]
+        val observer = observerHolder[0]
+        val source = sourceHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.exec(destination, "PRAGMA journal_mode=WAL"))
+            assertEquals(SQL_OK, sqlite.exec(destination, "CREATE TABLE state(value TEXT NOT NULL)"))
+            assertEquals(SQL_OK, sqlite.exec(destination, "INSERT INTO state VALUES('old')"))
+            assertEquals(SQL_OK, sqlite.exec(source, "CREATE TABLE state(value TEXT NOT NULL)"))
+            assertEquals(SQL_OK, sqlite.exec(source, "INSERT INTO state VALUES('restored')"))
+            assertEquals("old", scalarText(observer, "SELECT value FROM state"))
+
+            assertEquals(SQL_OK, sqlite.restoreDatabaseFrom(destination, sourcePath))
+
+            assertEquals("restored", scalarText(observer, "SELECT value FROM state"))
+            assertEquals("wal", scalarText(destination, "PRAGMA journal_mode"))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(source))
+            assertEquals(SQL_OK, sqlite.closeV2(observer))
+            assertEquals(SQL_OK, sqlite.closeV2(destination))
+        }
+    }
+
+    @Test
+    fun `strict changeset apply rejects reserved and unknown tables before applying any row`() {
+        val reservedChangeset = captureChangeset(
+            "reserved-source.db",
+            "CREATE TABLE cache_entries(id INTEGER PRIMARY KEY, value TEXT NOT NULL);" +
+                "CREATE TABLE _SeLeKt_ClUsTeR_Requests(id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+            "INSERT INTO cache_entries VALUES(1, 'application');" +
+                "INSERT INTO _SeLeKt_ClUsTeR_Requests VALUES(1, 'forged')"
+        )
+        val unknownChangeset = captureChangeset(
+            "unknown-source.db",
+            "CREATE TABLE unknown_entries(id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+            "INSERT INTO unknown_entries VALUES(1, 'unknown')"
+        )
+        val replicaHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "protected-replica.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, replicaHolder)
+        )
+        val replica = replicaHolder[0]
+        try {
+            assertEquals(
+                SQL_OK,
+                sqlite.exec(
+                    replica,
+                    "CREATE TABLE cache_entries(id INTEGER PRIMARY KEY, value TEXT NOT NULL);" +
+                        "CREATE TABLE _selekt_cluster_requests(id INTEGER PRIMARY KEY, value TEXT NOT NULL)"
+                )
+            )
+
+            assertEquals(SQL_AUTH, sqlite.changesetApplyStrict(replica, reservedChangeset))
+            assertEquals("0:0", scalarText(replica, "SELECT count(*) || ':' || " +
+                "(SELECT count(*) FROM _selekt_cluster_requests) FROM cache_entries"))
+            assertEquals(SQL_AUTH, sqlite.changesetApplyStrict(replica, unknownChangeset))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(replica))
+        }
+    }
+
+    @Test
+    fun `strict changeset apply rejects incompatible column and primary key layouts before applying any row`() {
+        val changeset = captureChangeset(
+            "incompatible-source.db",
+            "CREATE TABLE compatible(id INTEGER PRIMARY KEY, value TEXT NOT NULL);" +
+                "CREATE TABLE drifted(id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+            "INSERT INTO compatible VALUES(1, 'valid');" +
+                "INSERT INTO drifted VALUES(1, 'must-not-apply')"
+        )
+        listOf(
+            "CREATE TABLE drifted(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE drifted(id INTEGER NOT NULL, value TEXT PRIMARY KEY NOT NULL)"
+        ).forEachIndexed { index, driftedSchema ->
+            val replicaHolder = LongArray(1)
+            assertEquals(
+                SQL_OK,
+                sqlite.openV2(
+                    File(tempDir, "incompatible-replica-$index.db").absolutePath,
+                    SQL_OPEN_READWRITE_OR_CREATE,
+                    replicaHolder
+                )
+            )
+            val replica = replicaHolder[0]
+            try {
+                assertEquals(
+                    SQL_OK,
+                    sqlite.exec(
+                        replica,
+                        "CREATE TABLE compatible(id INTEGER PRIMARY KEY, value TEXT NOT NULL);$driftedSchema"
+                    )
+                )
+
+                assertEquals(SQL_SCHEMA, sqlite.changesetApplyStrict(replica, changeset))
+                assertEquals("0", scalarText(replica, "SELECT count(*) FROM compatible"))
+            } finally {
+                assertEquals(SQL_OK, sqlite.closeV2(replica))
+            }
+        }
+    }
+
+    @Test
+    fun `strict changeset apply accepts compatible trailing target columns`() {
+        val changeset = captureChangeset(
+            "compatible-source.db",
+            "CREATE TABLE entries(id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+            "INSERT INTO entries VALUES(1, 'applied')"
+        )
+        val replicaHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(
+                File(tempDir, "compatible-replica.db").absolutePath,
+                SQL_OPEN_READWRITE_OR_CREATE,
+                replicaHolder
+            )
+        )
+        val replica = replicaHolder[0]
+        try {
+            assertEquals(
+                SQL_OK,
+                sqlite.exec(
+                    replica,
+                    "CREATE TABLE entries(" +
+                        "id INTEGER PRIMARY KEY, value TEXT NOT NULL, added TEXT NOT NULL DEFAULT 'default')"
+                )
+            )
+
+            assertEquals(SQL_OK, sqlite.changesetApplyStrict(replica, changeset))
+            assertEquals("applied:default", scalarText(replica, "SELECT value || ':' || added FROM entries"))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(replica))
+        }
+    }
+
+    @Test
+    fun `rowid session changeset replicates tables without declared primary keys`() {
+        val sourceHolder = LongArray(1)
+        val replicaHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "rowid-source.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, sourceHolder)
+        )
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "rowid-replica.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, replicaHolder)
+        )
+        val source = sourceHolder[0]
+        val replica = replicaHolder[0]
+        var session = 0L
+        try {
+            val schema = "CREATE TABLE cache_entries(value TEXT NOT NULL)"
+            assertEquals(SQL_OK, sqlite.exec(source, schema))
+            assertEquals(SQL_OK, sqlite.exec(replica, schema))
+            assertEquals(SQL_OK, sqlite.exec(source, "INSERT INTO cache_entries VALUES('one'), ('two')"))
+            assertEquals(SQL_OK, sqlite.exec(replica, "INSERT INTO cache_entries VALUES('one'), ('two')"))
+
+            val sessionHolder = LongArray(1)
+            assertEquals(SQL_OK, sqlite.sessionCreate(source, "main", sessionHolder))
+            session = sessionHolder[0]
+            assertEquals(SQL_OK, sqlite.sessionEnableRowId(session))
+            assertEquals(SQL_OK, sqlite.sessionAttach(session, "cache_entries"))
+            assertEquals(SQL_OK, sqlite.exec(source, "UPDATE cache_entries SET value='updated' WHERE rowid=1"))
+            assertEquals(SQL_OK, sqlite.exec(source, "DELETE FROM cache_entries WHERE rowid=2"))
+            assertEquals(SQL_OK, sqlite.exec(source, "INSERT INTO cache_entries VALUES('three')"))
+
+            val changesetHolder = arrayOfNulls<ByteArray>(1)
+            assertEquals(SQL_OK, sqlite.sessionChangeset(session, changesetHolder))
+            val changeset = assertNotNull(changesetHolder[0])
+            assertTrue(changeset.isNotEmpty())
+            assertEquals(SQL_OK, sqlite.changesetApplyStrict(replica, changeset))
+            assertEquals("1:updated,2:three", scalarText(replica, "SELECT group_concat(rowid || ':' || value) FROM cache_entries"))
+        } finally {
+            if (session != 0L) {
+                sqlite.sessionDelete(session)
+            }
+            assertEquals(SQL_OK, sqlite.closeV2(replica))
+            assertEquals(SQL_OK, sqlite.closeV2(source))
+        }
+    }
+
+    @Test
+    fun `cluster replication schema validation rejects nullable explicit primary keys`() {
+        val dbHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "schema-validation.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, dbHolder)
+        )
+        val db = dbHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE no_pk(value TEXT)"))
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE integer_pk(id INTEGER PRIMARY KEY, value TEXT)"))
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE text_pk(id TEXT PRIMARY KEY NOT NULL, value TEXT)"))
+            assertEquals(
+                SQL_OK,
+                sqlite.exec(db, "CREATE TABLE composite_pk(a TEXT, b TEXT, PRIMARY KEY(a, b)) WITHOUT ROWID")
+            )
+            assertEquals(SQL_OK, sqlite.validateClusterReplicationSchema(db))
+
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE nullable_pk(id TEXT PRIMARY KEY, value TEXT)"))
+            assertEquals(SQL_CONSTRAINT, sqlite.validateClusterReplicationSchema(db))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(db))
+        }
+    }
+
+    @Test
+    fun `cluster replication schema validation rejects descending integer primary key`() {
+        val dbHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "descending-pk.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, dbHolder)
+        )
+        val db = dbHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE unsafe(id INTEGER PRIMARY KEY DESC, value TEXT)"))
+            assertEquals(SQL_CONSTRAINT, sqlite.validateClusterReplicationSchema(db))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(db))
+        }
+    }
+
+    @Test
+    fun `cluster replication schema validation rejects application virtual tables`() {
+        val dbHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "virtual-table.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, dbHolder)
+        )
+        val db = dbHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE VIRTUAL TABLE unsafe USING fts5(value)"))
+            assertEquals(SQL_CONSTRAINT, sqlite.validateClusterReplicationSchema(db))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(db))
+        }
+    }
+
+    @Test
+    fun `cluster replication schema validation rejects triggers and temporary objects`() {
+        val dbHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "forbidden-schema.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, dbHolder)
+        )
+        val db = dbHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE entries(id INTEGER PRIMARY KEY)"))
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TRIGGER unsafe AFTER INSERT ON entries BEGIN SELECT 1; END"))
+            assertEquals(SQL_CONSTRAINT, sqlite.validateClusterReplicationSchema(db))
+            assertEquals(SQL_OK, sqlite.exec(db, "DROP TRIGGER unsafe"))
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TEMP TABLE transient(id INTEGER PRIMARY KEY)"))
+            assertEquals(SQL_CONSTRAINT, sqlite.validateClusterReplicationSchema(db))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(db))
+        }
+    }
+
+    private fun scalarText(db: Long, sql: String): String? {
+        val statementHolder = LongArray(1)
+        assertEquals(SQL_OK, sqlite.prepareV2(db, sql, sql.length, statementHolder))
+        try {
+            assertEquals(SQL_ROW, sqlite.step(statementHolder[0]))
+            return sqlite.columnText(statementHolder[0], 0)
+        } finally {
+            assertEquals(SQL_OK, sqlite.finalize(statementHolder[0]))
+        }
+    }
+
+    @Test
+    fun `cluster schema execution permits only single application DDL statements`() {
+        val holder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(File(tempDir, "schema-policy.db").absolutePath, SQL_OPEN_READWRITE_OR_CREATE, holder)
+        )
+        val db = holder[0]
+        try {
+            assertEquals(
+                SQL_OK,
+                sqlite.exec(
+                    db,
+                    "CREATE TABLE _selekt_cluster_requests(request_id BLOB PRIMARY KEY);" +
+                        "CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);" +
+                        "INSERT INTO counted(v) VALUES('x')"
+                )
+            )
+            listOf(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT NOT NULL DEFAULT ';', b INT)",
+                "CREATE INDEX t_a ON t(a)",
+                "CREATE INDEX t_lower ON t(lower(a)) WHERE b > 0",
+                "CREATE VIEW t_view AS SELECT a FROM t",
+                "ALTER TABLE t ADD COLUMN c INT",
+                "ALTER TABLE t RENAME COLUMN b TO bb",
+                "ALTER TABLE t DROP COLUMN c",
+                "ALTER TABLE t RENAME TO renamed",
+                "REINDEX t_a",
+                "  -- leading comment\n DROP INDEX t_a;  ",
+                "DROP VIEW t_view",
+                "DROP TABLE counted"
+            ).forEach { sql -> assertEquals(SQL_OK, sqlite.clusterSchemaExec(db, sql), sql) }
+            assertRejectedClusterSchemaCommands(db)
+
+            assertEquals(
+                "renamed",
+                scalarText(db, "SELECT group_concat(name) FROM sqlite_schema WHERE type IN ('table', 'view') " +
+                    "AND name NOT LIKE 'sqlite%' AND name NOT LIKE '\\_selekt%' ESCAPE '\\'")
+            )
+            assertEquals("0", scalarText(db, "SELECT count(*) FROM sqlite_schema WHERE name IN ('leak', 'schema_leak')"))
+            // The authorizer is removed afterwards, so ordinary access on the connection is unaffected.
+            assertEquals(SQL_OK, sqlite.exec(db, "PRAGMA foreign_keys=ON"))
+        } finally {
+            assertEquals(SQL_OK, sqlite.closeV2(db))
+        }
+    }
+
+    private fun assertRejectedClusterSchemaCommands(db: Long) {
+        listOf(
+            "CREATE TRIGGER audit AFTER INSERT ON renamed BEGIN SELECT 1; END",
+            "CREATE TEMP TABLE scratch(x)",
+            "CREATE TABLE copied AS SELECT a FROM renamed",
+            "CREATE VIRTUAL TABLE docs USING fts5(body)",
+            "DROP TABLE _selekt_cluster_requests",
+            "DROP TABLE _SELEKT_CLUSTER_REQUESTS",
+            "ALTER TABLE _Selekt_Cluster_Requests ADD COLUMN extra INT",
+            "CREATE INDEX reserved_index ON _selekt_cluster_requests(request_id)",
+            "CREATE TABLE _selekt_cluster_shadow(id INTEGER PRIMARY KEY)",
+            "CREATE VIEW leak AS SELECT * FROM _selekt_cluster_requests",
+            "CREATE VIEW schema_leak AS SELECT sql FROM sqlite_schema",
+            "ANALYZE",
+            "PRAGMA foreign_keys=OFF",
+            "ATTACH ':memory:' AS other",
+            "BEGIN",
+            "DELETE FROM renamed",
+            "SELECT 1"
+        ).forEach { sql -> assertEquals(SQL_AUTH, sqlite.clusterSchemaExec(db, sql) and 0xff, sql) }
+        listOf(
+            "",
+            "-- only a comment",
+            "CREATE TABLE one(id INTEGER PRIMARY KEY); CREATE TABLE two(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE three(id INTEGER PRIMARY KEY); DROP TABLE renamed"
+        ).forEach { sql -> assertEquals(SQL_MISUSE, sqlite.clusterSchemaExec(db, sql), sql) }
     }
 
     @Test
@@ -1558,6 +1970,139 @@ internal class ExternalSQLiteTest {
         val result = runCatching { sqlite.databaseConfig(db, Int.MAX_VALUE, -1) }
         result.onSuccess { assertEquals(SQL_ERROR, it) }
         result.onFailure { assertIs<IllegalArgumentException>(it) }
+    }
+
+    @Test
+    fun `cluster statement authorizer classifies compiled statements`() = withDatabase { db ->
+        assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE application_data(value INTEGER PRIMARY KEY)"))
+        assertEquals(SQL_OK, sqlite.exec(db, "CREATE INDEX application_index ON application_data(value)"))
+        assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE _selekt_cluster_metadata(value INTEGER)"))
+        assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, true))
+
+        fun prepareResult(sql: String): SQLCode {
+            val statementHolder = LongArray(1)
+            return sqlite.prepareV2(db, sql, sql.toByteArray(Charsets.UTF_8).size, statementHolder).also {
+                if (statementHolder[0] != 0L) {
+                    sqlite.finalize(statementHolder[0])
+                }
+            }
+        }
+
+        listOf(
+            "SELECT value FROM application_data",
+            "PRAGMA table_xinfo('application_data')"
+        ).forEach { sql -> assertEquals(SQL_OK, prepareResult(sql), sql) }
+
+        listOf(
+            "INSERT INTO application_data VALUES (1)",
+            "UPDATE application_data SET value = 2",
+            "DELETE FROM application_data"
+        ).forEach { sql -> assertEquals(SQL_AUTH, prepareResult(sql), sql) }
+
+        assertEquals(SQL_OK, sqlite.clusterStatementClassificationAuthorizer(db, true))
+        listOf(
+            "INSERT INTO application_data VALUES (1)",
+            "UPDATE application_data SET value = 2",
+            "DELETE FROM application_data"
+        ).forEach { sql -> assertEquals(SQL_OK, prepareResult(sql), sql) }
+        assertEquals(SQL_AUTH, prepareResult("ATTACH ':memory:' AS other"))
+        assertEquals(SQL_OK, sqlite.clusterStatementClassificationAuthorizer(db, false))
+
+        listOf(
+            "ATTACH ':memory:' AS other",
+            "DETACH other",
+            "PRAGMA foreign_keys",
+            "PRAGMA table_xinfo('_SELEKT_CLUSTER_METADATA')",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SAVEPOINT s",
+            "RELEASE s",
+            "CREATE TABLE forbidden(value INTEGER)",
+            "CREATE VIEW forbidden_view AS SELECT 1",
+            "CREATE INDEX forbidden_index ON application_data(value)",
+            "ALTER TABLE application_data ADD COLUMN other INTEGER",
+            "DROP TABLE application_data",
+            "REINDEX application_index",
+            "ANALYZE",
+            "SELECT value FROM _SELEKT_CLUSTER_METADATA",
+            "INSERT INTO _SELEKT_CLUSTER_METADATA VALUES (1)",
+            "UPDATE _SELEKT_CLUSTER_METADATA SET value = 2",
+            "DELETE FROM _SELEKT_CLUSTER_METADATA"
+        ).forEach { sql -> assertEquals(SQL_AUTH, prepareResult(sql), sql) }
+
+        val vacuum = LongArray(1)
+        assertEquals(SQL_OK, sqlite.prepareV2(db, "VACUUM", 6, vacuum))
+        assertEquals(SQL_AUTH, sqlite.step(vacuum[0]))
+        sqlite.finalize(vacuum[0])
+
+        assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, false))
+        assertEquals(SQL_OK, prepareResult("BEGIN"))
+        assertEquals(SQL_OK, prepareResult("PRAGMA foreign_keys"))
+    }
+
+    @Test
+    fun `cluster statement authorizer permits session capture of application DML`() = withDatabase { db ->
+        assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE application_data(value INTEGER PRIMARY KEY)"))
+        val sessionHolder = LongArray(1)
+        assertEquals(SQL_OK, sqlite.sessionCreate(db, "main", sessionHolder))
+        val session = sessionHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.sessionAttach(session, null))
+            assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, true))
+            assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, false))
+            assertEquals(SQL_OK, sqlite.exec(db, "BEGIN"))
+            assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, true))
+            val sql = "INSERT INTO application_data VALUES (1)"
+            val statementHolder = LongArray(1)
+            assertEquals(SQL_OK, sqlite.prepareV2(db, sql, sql.length, statementHolder))
+            assertEquals(SQL_DONE, sqlite.step(statementHolder[0]))
+            sqlite.finalize(statementHolder[0])
+            assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, false))
+            val changesetHolder = arrayOfNulls<ByteArray>(1)
+            assertEquals(SQL_OK, sqlite.sessionChangeset(session, changesetHolder))
+            assertTrue(checkNotNull(changesetHolder[0]).isNotEmpty())
+            assertEquals(SQL_OK, sqlite.exec(db, "ROLLBACK"))
+        } finally {
+            sqlite.sessionDelete(session)
+        }
+    }
+
+    @Test
+    fun `forced cluster rollback ends an idle transaction while the authorizer remains installed`() {
+        val dbHolder = LongArray(1)
+        assertEquals(
+            SQL_OK,
+            sqlite.openV2(
+                File(tempDir, "forced-rollback.db").absolutePath,
+                SQL_OPEN_READWRITE_OR_CREATE or SQL_OPEN_FULL_MUTEX,
+                dbHolder
+            )
+        )
+        val db = dbHolder[0]
+        try {
+            assertEquals(SQL_OK, sqlite.exec(db, "CREATE TABLE application_data(value INTEGER PRIMARY KEY)"))
+            assertEquals(SQL_OK, sqlite.exec(db, "BEGIN IMMEDIATE"))
+            assertEquals(SQL_OK, sqlite.clusterStatementAuthorizer(db, true))
+            assertEquals(SQL_OK, sqlite.exec(db, "INSERT INTO application_data VALUES (1)"))
+            assertEquals(0, sqlite.getAutocommit(db))
+
+            assertEquals(SQL_OK, sqlite.forceClusterTransactionRollback(db))
+            assertTrue(sqlite.getAutocommit(db) != 0)
+            assertEquals(SQL_OK, sqlite.forceClusterTransactionRollback(db))
+
+            val statementHolder = LongArray(1)
+            assertEquals(SQL_OK, sqlite.prepareV2(db, "SELECT count(*) FROM application_data", -1, statementHolder))
+            try {
+                assertEquals(SQL_ROW, sqlite.step(statementHolder[0]))
+                assertEquals(0, sqlite.columnInt(statementHolder[0], 0))
+            } finally {
+                sqlite.finalize(statementHolder[0])
+            }
+            assertEquals(SQL_AUTH, sqlite.exec(db, "BEGIN"))
+        } finally {
+            sqlite.closeV2(db)
+        }
     }
 
     private inline fun withDatabase(block: (Long) -> Unit) {

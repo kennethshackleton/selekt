@@ -22,6 +22,7 @@ import com.bloomberg.selekt.DatabaseConfiguration
 import com.bloomberg.selekt.DatabaseKey
 import com.bloomberg.selekt.SQLCode
 import com.bloomberg.selekt.SQLDatabase
+import com.bloomberg.selekt.SQLTransactionReplicator
 import com.bloomberg.selekt.SQLite
 import com.bloomberg.selekt.SQLiteJournalMode
 import com.bloomberg.selekt.externalSQLiteSingleton
@@ -213,6 +214,21 @@ class SelektDataSource internal constructor(
             synchronized(configurationLock) { field = value }
         }
 
+    /**
+     * Experimental transaction replication integration used by `selekt-cluster-jdbc`.
+     * Replacing it closes this data source's idle database instances.
+     */
+    @Volatile
+    var transactionReplicator: SQLTransactionReplicator? = null
+        set(value) {
+            lifecycle.withOpenDataSourceForUpdate {
+                if (field !== value) {
+                    field = value
+                    databaseCache.clear()
+                }
+            }
+        }
+
     private val keyLock = Any()
 
     @Volatile
@@ -249,7 +265,7 @@ class SelektDataSource internal constructor(
                 val (connectionURL, mergedProperties) = snapshotConnectionSettings()
                 val database = getOrCreateDatabase(connectionURL, mergedProperties, encryptionKeyBytes, keyHash)
                 runCatching {
-                    JdbcConnection(database, connectionURL, mergedProperties)
+                    JdbcConnection(database, connectionURL, mergedProperties, transactionReplicator)
                 }.getOrElse {
                     runCatching(database::releaseConnection)
                     throw it
@@ -430,7 +446,8 @@ class SelektDataSource internal constructor(
             foreignKeys = properties.getStrictBooleanProperty(PROPERTY_FOREIGN_KEYS, true),
             useNativeTransactionListeners = true,
             cursorWindowSize = cursorWindowSizeValue,
-            cursorWindowByteSize = cursorWindowByteSizeValue
+            cursorWindowByteSize = cursorWindowByteSizeValue,
+            transactionReplicator = transactionReplicator
         )
     }
 
