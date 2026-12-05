@@ -63,6 +63,7 @@ kotlin {
 sourceSets {
     test {
         resources {
+            srcDir("../selekt-java/src/integrationTest/resources")
             srcDir(layout.buildDirectory.dir("intermediates/libs"))
         }
     }
@@ -163,7 +164,7 @@ listOf("frameworkIntegrationTest" to 17, "frameworkIntegrationTestJava25" to 25)
 }
 
 tasks.named("check") {
-    dependsOn("frameworkIntegrationTest", "frameworkIntegrationTestJava25")
+    dependsOn("frameworkIntegrationTest", "frameworkIntegrationTestJava25", "integrationTest", "integrationTestJava25")
 }
 
 val jvmFuzzProfile = providers.gradleProperty("selekt.fuzz.profile").getOrElse("smoke")

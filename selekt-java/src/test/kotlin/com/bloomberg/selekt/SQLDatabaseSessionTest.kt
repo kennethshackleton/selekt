@@ -63,6 +63,30 @@ internal class SQLDatabaseSessionTest {
     }
 
     @Test
+    fun `close discards mixed savepoints and success flags before writer reuse`() {
+        val fixture = SessionFixture()
+        fixture.sqlSession.beginImmediateTransaction()
+        fixture.sqlSession.setTransactionSuccessful()
+        fixture.sqlSession.setSavepoint("user_outer")
+        fixture.sqlSession.beginImmediateTransaction()
+        fixture.sqlSession.setTransactionSuccessful()
+        fixture.sqlSession.setSavepoint("user_inner")
+
+        fixture.session.close()
+
+        assertFalse(fixture.sqlSession.inTransaction)
+        verify(fixture.executor).execute("ROLLBACK")
+        verify(fixture.executor, never()).executeWithRetry("END")
+        verify(fixture.pool).returnObject(fixture.executor)
+        fixture.sqlSession.beginImmediateTransaction()
+        assertFailsWith<IllegalStateException> { fixture.sqlSession.rollbackToSavepoint("user_inner") }
+        fixture.sqlSession.endTransaction()
+        assertFalse(fixture.sqlSession.inTransaction)
+        verify(fixture.executor, times(2)).execute("ROLLBACK")
+        verify(fixture.pool, times(2)).returnObject(fixture.executor)
+    }
+
+    @Test
     fun `close rolls back an outer transaction marked successful`() {
         val fixture = SessionFixture()
         fixture.sqlSession.beginImmediateTransaction()

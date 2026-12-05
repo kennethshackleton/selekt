@@ -21,6 +21,7 @@ import com.bloomberg.selekt.ICursor
 import com.bloomberg.selekt.SQLDatabase
 import com.bloomberg.selekt.jdbc.connection.JdbcConnection
 import com.bloomberg.selekt.jdbc.connection.testSharedDatabase
+import com.bloomberg.selekt.jdbc.driver.SelektDriver
 import com.bloomberg.selekt.jdbc.util.ConnectionURL
 import java.sql.Connection
 import java.sql.DatabaseMetaData
@@ -81,9 +82,9 @@ internal class JdbcDatabaseMetaDataTest {
     @Test
     fun driverInfo(): Unit = metaData.run {
         assertEquals("Selekt SQLite JDBC", driverName)
-        assertEquals("4.3", driverVersion)
-        assertEquals(4, driverMajorVersion)
-        assertEquals(3, driverMinorVersion)
+        assertEquals(SelektDriver.DRIVER_VERSION, driverVersion)
+        assertEquals(SelektDriver.MAJOR_VERSION, driverMajorVersion)
+        assertEquals(SelektDriver.MINOR_VERSION, driverMinorVersion)
     }
 
     @Test
@@ -562,8 +563,9 @@ internal class JdbcDatabaseMetaDataTest {
 
     @Test
     fun databaseVersions(): Unit = metaData.run {
-        assertEquals(3, databaseMajorVersion)
-        assertEquals(51, databaseMinorVersion)
+        val parts = databaseProductVersion.split('.')
+        assertEquals(parts[0].toInt(), databaseMajorVersion)
+        assertEquals(parts[1].toInt(), databaseMinorVersion)
     }
 
     @Test

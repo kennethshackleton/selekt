@@ -18,6 +18,8 @@ package com.bloomberg.selekt.jdbc.metadata
 
 import com.bloomberg.selekt.SQLDatabase
 import com.bloomberg.selekt.jdbc.connection.JdbcConnection
+import com.bloomberg.selekt.jdbc.driver.SQLiteRuntimeVersion
+import com.bloomberg.selekt.jdbc.driver.SelektDriver
 import com.bloomberg.selekt.jdbc.result.JdbcResultSet
 import com.bloomberg.selekt.jdbc.util.ConnectionURL
 import java.sql.Connection
@@ -59,6 +61,8 @@ private fun StringBuilder.appendGlobLiteral(character: Char) {
 internal val SAFE_JDBC_TYPE_NAME: Regex = Regex("^[A-Z_][A-Z0-9_]*(?: [A-Z][A-Z0-9_]*)*$")
 internal const val FALLBACK_JDBC_TYPE_NAME: String = "TEXT"
 private const val SAFE_TYPE_NAME_MAX_LENGTH = 64
+private const val SQLITE_MAJOR_VERSION_SCALE = 1_000_000
+private const val SQLITE_VERSION_COMPONENT_SCALE = 1_000
 
 @JvmSynthetic
 internal fun sanitiseDeclaredTypeName(
@@ -165,19 +169,21 @@ internal class JdbcDatabaseMetaData(
 
     override fun getDatabaseProductName(): String = "SQLite"
 
-    override fun getDatabaseProductVersion(): String = "3.51.2"
+    override fun getDatabaseProductVersion(): String = SQLiteRuntimeVersion.version
 
-    override fun getDatabaseMajorVersion(): Int = 3
+    override fun getDatabaseMajorVersion(): Int =
+        SQLiteRuntimeVersion.number / SQLITE_MAJOR_VERSION_SCALE
 
-    override fun getDatabaseMinorVersion(): Int = 51
+    override fun getDatabaseMinorVersion(): Int =
+        SQLiteRuntimeVersion.number / SQLITE_VERSION_COMPONENT_SCALE % SQLITE_VERSION_COMPONENT_SCALE
 
     override fun getDriverName(): String = "Selekt SQLite JDBC"
 
-    override fun getDriverVersion(): String = "4.3"
+    override fun getDriverVersion(): String = SelektDriver.DRIVER_VERSION
 
-    override fun getDriverMajorVersion(): Int = 4
+    override fun getDriverMajorVersion(): Int = SelektDriver.MAJOR_VERSION
 
-    override fun getDriverMinorVersion(): Int = 3
+    override fun getDriverMinorVersion(): Int = SelektDriver.MINOR_VERSION
 
     override fun getJDBCMajorVersion(): Int = 4
 
